@@ -470,6 +470,14 @@ export function App({
           for (const r of replace) {
             fleetCache.delete(r.id);
             forgetStops(r.id); // same id, another cluster: never resume the old one's stop
+            // Secret headers the new version no longer has: their keychain entries would be left with nothing
+            // pointing at them (Remove deletes the keys of the connection as it is). Audit of 839cae6.
+            const old = connections.find((c) => c.id === r.id);
+            const stale = old ? secretKeysOf(old).filter((k) => !secretKeysOf(r).includes(k)) : [];
+            if (forget && old && stale.length) {
+              const drop = () => forget(r.name, stale).catch((e: unknown) => keyToast(e, r.name, drop));
+              void drop();
+            }
           }
           const n = added.length + replace.length;
           toast({ severity: 'success', message: `Imported ${n} connection${n === 1 ? '' : 's'}.` });

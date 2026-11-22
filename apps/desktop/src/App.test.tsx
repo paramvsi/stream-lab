@@ -1275,3 +1275,49 @@ describe("ruled 2026-11-22: Remove deletes the connection's keychain secrets (CO
     await vi.waitFor(() => expect(forget).toHaveBeenCalledTimes(2));
   });
 });
+
+describe('audit of 839cae6: Import → Replace deletes the secret headers the new version no longer has', () => {
+  it('the old header entry goes; the kept ones stay', async () => {
+    const base = {
+      id: 'c_X',
+      name: 'payments-prod',
+      url: 'https://pay:8081',
+      kind: 'standalone',
+      env: 'dev',
+      readOnly: false,
+      basePath: '',
+      auth: { type: 'bearer' },
+      transport: { type: 'direct' },
+      timeoutMs: 10_000,
+      pollMs: 5_000,
+    } as const;
+    const forget = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TooltipProvider>
+        <ToastProvider>
+          <App
+            saved={{
+              load: async () => [{ ...base, headers: [{ name: 'X-Api-Key', secret: true }] } as never],
+              save: async () => {},
+            }}
+            forget={forget}
+          />
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+    await userEvent.click(await screen.findByRole('button', { name: 'Import' }));
+    const dialog = screen.getByRole('dialog', { name: 'Import connections' });
+    const file = exportConnections([
+      { ...base, id: 'other', headers: [{ name: 'X-Tenant-Key', secret: true }] },
+    ]);
+    await userEvent.upload(
+      dialog.querySelector('input[type="file"]') as HTMLInputElement,
+      new File([file], 'c.json'),
+    );
+    await userEvent.selectOptions(within(dialog).getByLabelText('payments-prod already exists'), 'replace');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Import 1' }));
+    await vi.waitFor(() =>
+      expect(forget).toHaveBeenCalledWith('payments-prod', ['streamlab/c_X/header:x-api-key']),
+    );
+  });
+});

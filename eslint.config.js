@@ -4,7 +4,16 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  { ignores: ['**/dist', '**/storybook-static', 'context/**', 'packages/errors/src/catalog.ts'] },
+  {
+    ignores: [
+      '**/dist',
+      '**/storybook-static',
+      'context/**',
+      'packages/errors/src/catalog.ts',
+      'apps/desktop/src-tauri/target/**',
+      'apps/desktop/src-tauri/gen/**',
+    ],
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

@@ -121,14 +121,16 @@ function gridWorst(): string[] {
       // nodes sit at 80k on both axes: on the line crossings. The mask is strongest toward the top left, so each
       // line's darkest pixel inside the box is the one nearest that corner: the box's top (vertical lines) or its
       // left (horizontal ones).
-      const first = (from: number) => g.left + 80 * Math.ceil((from - g.left) / 80);
-      const firstY = (from: number) => g.top + 80 * Math.ceil((from - g.top) / 80);
-      for (let x = first(b.left); x <= b.right; x += 80)
-        for (let y = firstY(b.top); y <= b.bottom; y += 80)
+      // Chrome rounds a fractional grid origin and draws a node as a disc about 4 px wide: a feature up to 2 px
+      // outside the box can still be drawn inside it, so the search reaches 2 px past each edge.
+      const first = (from: number) => g.left + 80 * Math.ceil((from - 2 - g.left) / 80);
+      const firstY = (from: number) => g.top + 80 * Math.ceil((from - 2 - g.top) / 80);
+      for (let x = first(b.left); x <= b.right + 2; x += 80)
+        for (let y = firstY(b.top); y <= b.bottom + 2; y += 80)
           worst = Math.min(worst, ratio(fg, blend(node, opacity * mask(x, y))));
-      for (let x = first(b.left); x <= b.right; x += 80)
+      for (let x = first(b.left); x <= b.right + 2; x += 80)
         worst = Math.min(worst, ratio(fg, blend(line, opacity * mask(x, b.top))));
-      for (let y = firstY(b.top); y <= b.bottom; y += 80)
+      for (let y = firstY(b.top); y <= b.bottom + 2; y += 80)
         worst = Math.min(worst, ratio(fg, blend(line, opacity * mask(b.left, y))));
       const need = large ? 3 : 4.5;
       if (worst < need)
@@ -171,6 +173,8 @@ function underCentre(sel: string): { ratio: number; need: number } | null {
 test('desktop screens pass AA contrast (color-contrast) against a fake cluster', async ({ page }) => {
   test.setTimeout(150_000);
   await page.goto('/');
+  // The grid keeps its own faint opacity (DESIGN_SYSTEM: subtle) once the entrance animation ends.
+  await expect.poll(() => page.locator('.sl-grid').evaluate((g) => getComputedStyle(g).opacity)).toBe('0.6');
   await contrast(page, 'Welcome (D01)');
   await page.getByRole('button', { name: 'Add a connection' }).click();
   await contrast(page, 'Kind picker (C01)');
@@ -181,7 +185,7 @@ test('desktop screens pass AA contrast (color-contrast) against a fake cluster',
   await page.getByLabel(/^Environment/).selectOption('prod');
   await page.getByLabel(/JobManager REST URL/).fill('http://prod:8081');
   await page.getByRole('button', { name: 'Save' }).click();
-  // The success toast, settled (it lasts 8 s; measuring takes well under 1 s).
+  // The success toast, settled (it lasts 4 s, TOAST_MS.success; measuring takes well under 1 s).
   await expect(page.locator('.sl-toast').getByText('Saved payments-prod.')).toBeVisible();
   await contrast(page, 'Toast · success', '.sl-toast');
   await expect(page.getByText('Healthy')).toBeVisible();

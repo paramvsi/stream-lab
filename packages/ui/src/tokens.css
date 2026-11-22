@@ -155,7 +155,9 @@
     transform: none;
   }
 }
-main > * {
+/* The background grid is decoration with its own faint opacity: the entrance animation's end (opacity 1, held by
+   `both`) would override it. */
+main > *:not(.sl-grid) {
   animation: sl-in 0.42s cubic-bezier(0.2, 0, 0, 1) both;
 }
 main > *:nth-child(2) {

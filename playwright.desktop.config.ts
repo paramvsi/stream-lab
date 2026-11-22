@@ -15,8 +15,10 @@ export default defineConfig({
     { name: 'desktop-1280', use: { viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
-    command: 'pnpm --filter @sl/desktop dev',
+    // One fake cluster for the screens (src/fakeCluster.ts, through main.tsx); a release build never has it.
+    command: 'VITE_FAKE_CLUSTER=1 pnpm --filter @sl/desktop dev',
     url: `http://localhost:${PORT}`,
-    reuseExistingServer: !process.env.CI,
+    // Never a server already running without the fake cluster.
+    reuseExistingServer: false,
   },
 });

@@ -1321,3 +1321,55 @@ describe('audit of 839cae6: Import → Replace deletes the secret headers the ne
     );
   });
 });
+
+describe('CONN-KEYCHAIN-STALE (audit of c6c596e)', () => {
+  it('a failed Replace cleanup says the connection was replaced, not removed; Try again deletes again', async () => {
+    const base = {
+      id: 'c_X',
+      name: 'payments-prod',
+      url: 'https://pay:8081',
+      kind: 'standalone',
+      env: 'dev',
+      readOnly: false,
+      basePath: '',
+      auth: { type: 'bearer' },
+      transport: { type: 'direct' },
+      timeoutMs: 10_000,
+      pollMs: 5_000,
+    } as const;
+    const forget = vi
+      .fn()
+      .mockRejectedValueOnce(new AppError('CONN-KEYCHAIN-DELETE', { conn: 'payments-prod' }))
+      .mockResolvedValueOnce(undefined);
+    render(
+      <TooltipProvider>
+        <ToastProvider>
+          <App
+            saved={{
+              load: async () => [{ ...base, headers: [{ name: 'X-Api-Key', secret: true }] } as never],
+              save: async () => {},
+            }}
+            forget={forget}
+          />
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+    await userEvent.click(await screen.findByRole('button', { name: 'Import' }));
+    const dialog = screen.getByRole('dialog', { name: 'Import connections' });
+    const file = exportConnections([{ ...base, id: 'other', headers: [] }]);
+    await userEvent.upload(
+      dialog.querySelector('input[type="file"]') as HTMLInputElement,
+      new File([file], 'c.json'),
+    );
+    await userEvent.selectOptions(within(dialog).getByLabelText('payments-prod already exists'), 'replace');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Import 1' }));
+    expect(
+      await screen.findByText(
+        'payments-prod was replaced, but secrets it no longer uses could not be deleted from the keychain.',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/was removed/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await vi.waitFor(() => expect(forget).toHaveBeenCalledTimes(2));
+  });
+});

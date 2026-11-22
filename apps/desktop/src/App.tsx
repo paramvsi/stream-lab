@@ -115,8 +115,14 @@ export function App({
   const errorToast = useErrorToast((_label, e) => retryDrop.current.get(e)?.());
   // The toast's Try again: the drop that failed, by its error.
   const retryDrop = useRef(new WeakMap<AppError, () => unknown>());
-  const keyToast = (e: unknown, conn: string, again: () => unknown) => {
-    const err = e instanceof AppError ? e : new AppError('CONN-KEYCHAIN-DELETE', { conn }, e);
+  // Remove: CONN-KEYCHAIN-DELETE; an import's Replace: CONN-KEYCHAIN-STALE (the connection stays).
+  const keyToast = (
+    e: unknown,
+    conn: string,
+    again: () => unknown,
+    code: 'CONN-KEYCHAIN-DELETE' | 'CONN-KEYCHAIN-STALE' = 'CONN-KEYCHAIN-DELETE',
+  ) => {
+    const err = e instanceof AppError && e.code === code ? e : new AppError(code, { conn }, e);
     retryDrop.current.set(err, again);
     errorToast(err);
   };
@@ -475,7 +481,8 @@ export function App({
             const old = connections.find((c) => c.id === r.id);
             const stale = old ? secretKeysOf(old).filter((k) => !secretKeysOf(r).includes(k)) : [];
             if (forget && old && stale.length) {
-              const drop = () => forget(r.name, stale).catch((e: unknown) => keyToast(e, r.name, drop));
+              const drop = () =>
+                forget(r.name, stale).catch((e: unknown) => keyToast(e, r.name, drop, 'CONN-KEYCHAIN-STALE'));
               void drop();
             }
           }

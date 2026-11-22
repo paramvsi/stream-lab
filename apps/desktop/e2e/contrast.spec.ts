@@ -6,10 +6,10 @@ import { expect, test, type Page } from '@playwright/test';
  * cluster (the dev server runs with VITE_FAKE_CLUSTER=1: playwright.desktop.config.ts), each checked by axe's
  * color-contrast rule (WCAG AA) at both viewports. The other axe rules run in jsdom (src/a11y.test.tsx).
  */
-const contrast = async (page: Page, where: string) => {
-  // A toast (e.g. "Saved …") times out on its own and fades while axe measures (seen at 1.02:1 mid-fade): wait for it
-  // to go. Toasts' own colours are checked by the axe run on every Storybook story (CI).
-  await expect(page.locator('.sl-toast')).toHaveCount(0, { timeout: 10_000 });
+const contrast = async (page: Page, where: string, only?: string) => {
+  // A toast (e.g. "Saved …") times out on its own and fades while axe measures (seen at 1.02:1 mid-fade): a screen
+  // waits for it to go. Toasts are measured on their own (`only: '.sl-toast'`), as soon as one has settled.
+  if (!only) await expect(page.locator('.sl-toast')).toHaveCount(0, { timeout: 10_000 });
   // Measure the settled colours: wait until every finite animation (fades, slides) has ended; looping ones
   // (spinners, skeleton pulses) never do. A colour mid-fade is lighter than its token.
   await page.evaluate(() =>
@@ -25,7 +25,8 @@ const contrast = async (page: Page, where: string) => {
   // axe measures everything else with the grid hidden.
   const overGrid = await page.evaluate(gridWorst);
   await page.addStyleTag({ content: '.sl-grid { visibility: hidden !important; }' });
-  const r = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
+  const builder = new AxeBuilder({ page }).withRules(['color-contrast']);
+  const r = await (only ? builder.include(only) : builder).analyze();
   await page.evaluate(() =>
     document
       .querySelectorAll('style')
@@ -88,7 +89,18 @@ function gridWorst(): string[] {
     const parent = grid.parentElement!;
     const base = hex(getComputedStyle(parent).backgroundColor);
     // The mask's alpha at a point (radial-gradient(ellipse 70% 100% at 0 0, black, transparent 70%)).
+    // The mask as the page has it: the fade below, or none (full strength). Any other mask is not modelled: say so.
+    const maskCss = getComputedStyle(grid).maskImage || getComputedStyle(grid).webkitMaskImage;
+    const faded =
+      /radial-gradient\(70% 100% at 0(px|%)? 0(px|%)?, (rgb\(0, 0, 0\)|black), (rgba\(0, 0, 0, 0\)|transparent) 70%\)/.test(
+        maskCss,
+      );
+    if (maskCss && maskCss !== 'none' && !faded) {
+      out.push(`.sl-grid mask not modelled: ${maskCss}`);
+      continue;
+    }
     const mask = (x: number, y: number) => {
+      if (!faded) return 1;
       const d = Math.hypot((x - g.left) / (0.7 * g.width), (y - g.top) / g.height);
       return Math.max(0, 1 - d / 0.7);
     };
@@ -105,15 +117,19 @@ function gridWorst(): string[] {
       const size = parseFloat(st.fontSize);
       const large = size >= 24 || (size >= 18.66 && Number(st.fontWeight) >= 700);
       let worst = Infinity;
-      // Nodes at (40 + 80k) on both axes from the grid's corner (background-position −40 px).
-      for (let x = g.left + 40 + 80 * Math.ceil((b.left - g.left - 40) / 80); x <= b.right; x += 80)
-        for (let y = g.top + 40 + 80 * Math.ceil((b.top - g.top - 40) / 80); y <= b.bottom; y += 80)
+      // Each node is centred in its 80 px tile, and the tile is shifted back 40 px (background-position), so
+      // nodes sit at 80k on both axes: on the line crossings. The mask is strongest toward the top left, so each
+      // line's darkest pixel inside the box is the one nearest that corner: the box's top (vertical lines) or its
+      // left (horizontal ones).
+      const first = (from: number) => g.left + 80 * Math.ceil((from - g.left) / 80);
+      const firstY = (from: number) => g.top + 80 * Math.ceil((from - g.top) / 80);
+      for (let x = first(b.left); x <= b.right; x += 80)
+        for (let y = firstY(b.top); y <= b.bottom; y += 80)
           worst = Math.min(worst, ratio(fg, blend(node, opacity * mask(x, y))));
-      // Lines at 80k on each axis.
-      for (let x = g.left + 80 * Math.ceil((b.left - g.left) / 80); x <= b.right; x += 80)
-        worst = Math.min(worst, ratio(fg, blend(line, opacity * mask(x, (b.top + b.bottom) / 2))));
-      for (let y = g.top + 80 * Math.ceil((b.top - g.top) / 80); y <= b.bottom; y += 80)
-        worst = Math.min(worst, ratio(fg, blend(line, opacity * mask((b.left + b.right) / 2, y))));
+      for (let x = first(b.left); x <= b.right; x += 80)
+        worst = Math.min(worst, ratio(fg, blend(line, opacity * mask(x, b.top))));
+      for (let y = firstY(b.top); y <= b.bottom; y += 80)
+        worst = Math.min(worst, ratio(fg, blend(line, opacity * mask(b.left, y))));
       const need = large ? 3 : 4.5;
       if (worst < need)
         out.push(
@@ -165,6 +181,9 @@ test('desktop screens pass AA contrast (color-contrast) against a fake cluster',
   await page.getByLabel(/^Environment/).selectOption('prod');
   await page.getByLabel(/JobManager REST URL/).fill('http://prod:8081');
   await page.getByRole('button', { name: 'Save' }).click();
+  // The success toast, settled (it lasts 8 s; measuring takes well under 1 s).
+  await expect(page.locator('.sl-toast').getByText('Saved payments-prod.')).toBeVisible();
+  await contrast(page, 'Toast · success', '.sl-toast');
   await expect(page.getByText('Healthy')).toBeVisible();
   await contrast(page, 'Fleet (D04)');
 

@@ -1,7 +1,7 @@
 import { AppError } from '@sl/errors';
 import { TransportError, type Connection } from '@sl/flink';
 import { describe, expect, it, vi } from 'vitest';
-import { saveSecrets, tauriHttp } from './tauri';
+import { deleteSecrets, saveSecrets, tauriHttp } from './tauri';
 
 const c = { id: 'a', name: 'payments-prod' } as Connection;
 
@@ -44,5 +44,17 @@ describe('saveSecrets', () => {
     const no = vi.fn().mockRejectedValue('denied');
     const e = await saveSecrets('p', [{ key: 'k', value: 'v' }], no).catch((x: unknown) => x);
     expect((e as AppError).code).toBe('CONN-KEYCHAIN');
+  });
+});
+
+describe('deleteSecrets', () => {
+  it('tries every key; any failure is CONN-KEYCHAIN-DELETE naming the connection', async () => {
+    const call = vi.fn(async (_c: string, a?: Record<string, unknown>) => {
+      if (a?.key === 'b') throw new Error('denied');
+    });
+    const e = await deleteSecrets('payments-prod', ['a', 'b', 'c'], call).catch((x: unknown) => x);
+    expect(call.mock.calls.map((c) => c[1]?.key)).toEqual(['a', 'b', 'c']);
+    expect((e as AppError).code).toBe('CONN-KEYCHAIN-DELETE');
+    expect((e as AppError).params).toEqual({ conn: 'payments-prod' });
   });
 });

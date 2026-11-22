@@ -1,7 +1,8 @@
-import { AppError, ErrorBanner, ErrorDialog, present } from '@sl/errors';
+import { AppError, ErrorBanner, ErrorDialog, present, useErrorToast } from '@sl/errors';
 import {
   jobBucket,
   listJobs,
+  secretKeysOf,
   type Connection,
   type FlinkHttp,
   type FlinkJobRow,
@@ -51,6 +52,7 @@ export function App({
   test,
   keep,
   saved,
+  forget,
 }: {
   transport?: (c: Connection) => FlinkHttp;
   /** Test connection before saving: the transport with the secret typed in the form (not yet in the keychain). */
@@ -59,6 +61,8 @@ export function App({
   keep?: (conn: string, secrets: { key: string; value: string }[]) => Promise<void>;
   /** The connections kept on this computer (the Tauri store); none: this session only. */
   saved?: Saved;
+  /** Remove deletes the connection's keychain entries (ruled 2026-11-22); rejects with CONN-KEYCHAIN-DELETE. */
+  forget?: (conn: string, keys: string[]) => Promise<void>;
 } = {}) {
   const [screen, setScreen] = useState<Screen>({ name: 'home' });
   const [connections, setConnections] = useState<Connection[]>([]);
@@ -108,6 +112,14 @@ export function App({
   // JOB-06: one history store for the app's life (SQLite with the Rust side).
   const [history] = useState(memoryHistory);
   const toast = useToast();
+  const errorToast = useErrorToast((_label, e) => retryDrop.current.get(e)?.());
+  // The toast's Try again: the drop that failed, by its error.
+  const retryDrop = useRef(new WeakMap<AppError, () => unknown>());
+  const keyToast = (e: unknown, conn: string, again: () => unknown) => {
+    const err = e instanceof AppError ? e : new AppError('CONN-KEYCHAIN-DELETE', { conn }, e);
+    retryDrop.current.set(err, again);
+    errorToast(err);
+  };
   // ACT-01: stops sent and still running, by connection and job, so a page left and come back to follows them on
   // (never offers a second stop). ponytail: a result that comes while elsewhere is not toasted (app-level tracking).
   const [stops, setStops] = useState(() => new Map<string, { rid: string; at: number }>());
@@ -495,9 +507,16 @@ export function App({
           {...(transport ? { onFleet: () => setScreen({ name: 'home' }) } : {})}
           onImport={() => setImporting(true)}
           onRemove={(id) => {
+            const gone = connections.find((c) => c.id === id);
             fleetCache.delete(id);
             forgetStops(id);
             setConnections((cs) => cs.filter((c) => c.id !== id));
+            // Its secrets too; the connection is removed either way, and a failure says so (Try again).
+            if (forget && gone) {
+              const drop = () =>
+                forget(gone.name, secretKeysOf(gone)).catch((e: unknown) => keyToast(e, gone.name, drop));
+              void drop();
+            }
           }}
         />
         {importDialog}

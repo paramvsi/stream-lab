@@ -1218,3 +1218,60 @@ describe('audit of e09fcb0 #1-3 (and b8e3cf4 #5, 08c0e9b #4)', () => {
     expect(screen.getAllByText('payments-prod')).toHaveLength(1);
   });
 });
+
+describe("ruled 2026-11-22: Remove deletes the connection's keychain secrets (CONN-KEYCHAIN-DELETE)", () => {
+  const pay = {
+    id: 'p1',
+    name: 'payments-prod',
+    url: 'https://pay:8081',
+    kind: 'standalone',
+    env: 'prod',
+    readOnly: false,
+    basePath: '',
+    auth: { type: 'bearer' },
+    headers: [{ name: 'X-Api-Key', secret: true }],
+    transport: { type: 'direct' },
+    timeoutMs: 10_000,
+    pollMs: 5_000,
+  } as const;
+  const app = (forget: (c: string, k: string[]) => Promise<void>) =>
+    render(
+      <TooltipProvider>
+        <ToastProvider>
+          <App saved={{ load: async () => [pay as never], save: async () => {} }} forget={forget} />
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+  const remove = async () => {
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove payments-prod' }));
+    await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove' }));
+  };
+  it('every entry it may have: login, gateway, proxy and each secret header', async () => {
+    const forget = vi.fn().mockResolvedValue(undefined);
+    app(forget);
+    await remove();
+    expect(forget).toHaveBeenCalledWith('payments-prod', [
+      'streamlab/p1/login',
+      'streamlab/p1/gateway',
+      'streamlab/p1/proxy',
+      'streamlab/p1/header:x-api-key',
+    ]);
+  });
+  it('a failure says so in a toast; the connection is gone anyway; Try again deletes again', async () => {
+    const forget = vi
+      .fn()
+      .mockRejectedValueOnce(new AppError('CONN-KEYCHAIN-DELETE', { conn: 'payments-prod' }))
+      .mockResolvedValueOnce(undefined);
+    app(forget);
+    await remove();
+    expect(
+      await screen.findByText(
+        'The connection payments-prod was removed, but its saved secrets could not be deleted from the keychain.',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Remove payments-prod' })).toBeNull();
+    // A toast's button: fireEvent (jsdom has no pointer capture for Radix Toast's swipe handling).
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await vi.waitFor(() => expect(forget).toHaveBeenCalledTimes(2));
+  });
+});

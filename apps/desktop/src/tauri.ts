@@ -39,3 +39,10 @@ export async function saveSecrets(
     throw new AppError('CONN-KEYCHAIN', { conn }, e);
   }
 }
+
+/** Remove a connection's keychain entries (each is tried; a missing one is fine). A failure is CONN-KEYCHAIN-DELETE. */
+export async function deleteSecrets(conn: string, keys: string[], call: Invoke = invoke): Promise<void> {
+  const failed: unknown[] = [];
+  for (const key of keys) await call('secret_delete', { key }).catch((e: unknown) => failed.push(e));
+  if (failed.length) throw new AppError('CONN-KEYCHAIN-DELETE', { conn }, failed[0]);
+}

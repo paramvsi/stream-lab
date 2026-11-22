@@ -105,6 +105,17 @@ export const isSecretHeader = (h: { name: string; secret: boolean }) =>
 export const secretKey = (connId: string, part: 'login' | 'gateway' | 'proxy' | `header:${string}`) =>
   `streamlab/${connId}/${part}`;
 
+/**
+ * Every keychain entry a connection may have (login, gateway, proxy, each secret header): what Remove deletes. An
+ * entry that was never written is fine to delete (secret_delete ignores a missing one).
+ */
+export const secretKeysOf = (c: Connection): string[] => [
+  secretKey(c.id, 'login'),
+  secretKey(c.id, 'gateway'),
+  secretKey(c.id, 'proxy'),
+  ...c.headers.filter(isSecretHeader).map((h) => secretKey(c.id, `header:${h.name.trim().toLowerCase()}`)),
+];
+
 /** An address without a user and password in it (they are never stored). */
 /**
  * Only the user and password are cut; the rest stays as written (no added "/", case or port). Up to the LAST "@"

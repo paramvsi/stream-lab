@@ -102,7 +102,13 @@ async function pan(page: Page, during: 'idle' | 'run') {
   process.stdout.write(`[perf] ${said}\n`);
   // CI's runner has no GPU (Chrome draws in software, on 4 shared vCPUs): an fps budget means nothing there, so CI
   // reports the numbers and the budget is enforced on a real machine (MORNING: a ruling on where it should gate).
-  if (process.env.CI) return;
+  if (process.env.CI) {
+    test.info().annotations.push({
+      type: 'budget',
+      description: 'fps budget not asserted on CI (no GPU); see [perf]',
+    });
+    return;
+  }
   expect({ mean: mean <= 1000 / 55, long: long <= 0.05 }).toEqual({ mean: true, long: true });
 }
 

@@ -46,7 +46,21 @@ const answers: Record<string, unknown> = {
     'jobs-cancelled': 0,
     'jobs-failed': 0,
   },
-  '/jobs/overview': { jobs: [{ ...job, 'last-modification': 1 }] },
+  // 100 jobs (the M11 budget: a 100-job list renders in under 1 s): the running one, and 99 finished batches.
+  '/jobs/overview': {
+    jobs: [
+      { ...job, 'last-modification': 1 },
+      ...Array.from({ length: 99 }, (_, i) => ({
+        jid: `b${String(i + 1).padStart(2, '0')}`,
+        name: `settlement-batch-${String(i + 1).padStart(2, '0')}`,
+        state: 'FINISHED',
+        'start-time': 1,
+        'end-time': 30_001,
+        duration: 30_000,
+        'last-modification': 30_001,
+      })),
+    ],
+  },
   '/jobs/a1': { ...job, now: 60_001, vertices: [vertex] },
   // One completed and one failed checkpoint: the rows render their status badges and cells (and the failure banner).
   '/jobs/a1/checkpoints': {

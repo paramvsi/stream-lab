@@ -58,3 +58,47 @@ describe('JOB-10 · the docs link in the shell (a WebView does not open target=_
     expect(shell.openExternal).not.toHaveBeenCalled();
   });
 });
+
+describe('audit of 5262532', () => {
+  beforeEach(() => {
+    shell.openExternal.mockReset();
+    shell.inTauri.mockReturnValue(true);
+  });
+  const url = () => termById('backpressure')!.docs;
+  const reopen = async () => {
+    await userEvent.keyboard('{Escape}');
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await userEvent.click(screen.getByRole('button', { name: 'Explain backpressure' }));
+    return screen.findByRole('dialog', { name: 'Backpressure' });
+  };
+  it('#1 closing the drawer clears the error; a failure that lands after a close is not shown on reopen', async () => {
+    shell.openExternal.mockRejectedValueOnce(new AppError('LINK-OPEN-FAILED', { url: url() }));
+    fireEvent.click(await show());
+    await screen.findByText(/could not open/);
+    let d = await reopen();
+    expect(within(d).queryByText(/could not open/)).toBeNull();
+    let fail: (e: unknown) => void = () => {};
+    shell.openExternal.mockImplementationOnce(() => new Promise((_, j) => (fail = j)));
+    fireEvent.click(within(d).getByRole('link', { name: /Flink docs/ }));
+    await userEvent.keyboard('{Escape}');
+    fail(new AppError('LINK-OPEN-FAILED', { url: url() }));
+    await userEvent.click(screen.getByRole('button', { name: 'Explain backpressure' }));
+    d = await screen.findByRole('dialog', { name: 'Backpressure' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(within(d).queryByText(/could not open/)).toBeNull();
+  });
+  it('#2 Try again keeps focus on its button while it runs; on success focus goes to the link', async () => {
+    shell.openExternal.mockRejectedValueOnce(new AppError('LINK-OPEN-FAILED', { url: url() }));
+    fireEvent.click(await show());
+    const d = screen.getByRole('dialog', { name: 'Backpressure' });
+    const again = await within(d).findByRole('button', { name: 'Try again' });
+    let ok: () => void = () => {};
+    shell.openExternal.mockImplementationOnce(() => new Promise<void>((r) => (ok = r)));
+    again.focus();
+    await userEvent.keyboard('{Enter}');
+    expect(again).toHaveFocus();
+    ok();
+    await vi.waitFor(() => expect(within(d).getByRole('link', { name: /Flink docs/ })).toHaveFocus());
+    expect(within(d).queryByText(/could not open/)).toBeNull();
+  });
+});

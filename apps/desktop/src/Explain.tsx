@@ -1,7 +1,7 @@
 import { CHAPTERS, termById } from '@sl/course';
 import { Button, Drawer } from '@sl/ui';
 import { Lightbulb } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { AppError, ErrorBanner } from '@sl/errors';
 import { inTauri, openExternal } from './tauri';
 
@@ -17,11 +17,32 @@ import { inTauri, openExternal } from './tauri';
 export function Explain({ term: id, label, tries = [] }: { term: string; label: string; tries?: string[] }) {
   const [open, setOpen] = useState(false);
   // LINK-OPEN-FAILED shows in the drawer: the modal hides everything outside it (toasts too) from screen readers.
+  // It belongs to this opening of the drawer: closing clears it, and an answer that comes after a close is dropped.
+  // The banner (and its focused Try again) stays while a retry runs; on success focus goes to the link.
   const [linkError, setLinkError] = useState<AppError | null>(null);
+  const opening = useRef(0);
+  const link = useRef<HTMLAnchorElement>(null);
+  const change = (o: boolean) => {
+    if (!o) {
+      opening.current++;
+      setLinkError(null);
+    }
+    setOpen(o);
+  };
   function openDocs(url: string) {
-    setLinkError(null);
-    void openExternal(url).catch((e: unknown) =>
-      setLinkError(e instanceof AppError ? e : new AppError('LINK-OPEN-FAILED', { url }, e)),
+    const mine = opening.current;
+    openExternal(url).then(
+      () => {
+        if (mine !== opening.current) return;
+        setLinkError((was) => {
+          if (was) requestAnimationFrame(() => link.current?.focus());
+          return null;
+        });
+      },
+      (e: unknown) => {
+        if (mine !== opening.current) return;
+        setLinkError(e instanceof AppError ? e : new AppError('LINK-OPEN-FAILED', { url }, e));
+      },
     );
   }
   const term = termById(id);
@@ -32,7 +53,7 @@ export function Explain({ term: id, label, tries = [] }: { term: string; label: 
       <Button size="sm" icon={<Lightbulb size={16} aria-hidden="true" />} onClick={() => setOpen(true)}>
         {label}
       </Button>
-      <Drawer open={open} onOpenChange={setOpen} title={term.name}>
+      <Drawer open={open} onOpenChange={change} title={term.name}>
         <div className="flex flex-col gap-3 text-[14px]">
           <p className="m-0 text-[12px] font-semibold tracking-wide text-muted uppercase">
             Concept · from the course
@@ -57,6 +78,7 @@ export function Explain({ term: id, label, tries = [] }: { term: string; label: 
             />
           )}
           <a
+            ref={link}
             href={term.docs}
             target="_blank"
             rel="noreferrer"

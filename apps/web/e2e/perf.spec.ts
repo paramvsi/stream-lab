@@ -56,20 +56,24 @@ async function pan(page: Page, during: 'idle' | 'run') {
 
   const r = await page.evaluate(
     () =>
-      new Promise<{ frames: number[]; moved: boolean; running: boolean }>((done) => {
+      new Promise<{ frames: number[]; panned: number; running: boolean }>((done) => {
         const pane = document.querySelector('.react-flow__pane')!;
         const vp = document.querySelector<HTMLElement>('.react-flow__viewport')!;
         const label = () =>
           document.querySelector('.react-flow__panel.top [data-run-label]')?.textContent ?? '';
-        const before = vp.style.transform;
+        // Frames whose viewport moved since the frame before: the pan must happen on (nearly) every one.
+        let last = vp.style.transform;
+        let panned = 0;
         const box = pane.getBoundingClientRect();
         const times: number[] = [];
         const tick = (t: number) => {
+          if (vp.style.transform !== last) panned++;
+          last = vp.style.transform;
           times.push(t);
           if (times.length > 90) {
             done({
               frames: times.slice(1).map((v, i) => v - times[i]!),
-              moved: vp.style.transform !== before,
+              panned,
               running: label().startsWith('Running'),
             });
             return;
@@ -89,8 +93,8 @@ async function pan(page: Page, during: 'idle' | 'run') {
         requestAnimationFrame(tick);
       }),
   );
-  // It panned, every frame, and the run was still going when it ended.
-  expect({ moved: r.moved, running: r.running }).toEqual({ moved: true, running: during === 'run' });
+  // It panned on (nearly) every frame, and a run was still going when it ended.
+  expect({ panned: r.panned >= 85, running: r.running }).toEqual({ panned: true, running: during === 'run' });
   const mean = r.frames.reduce((s, f) => s + f, 0) / r.frames.length;
   const long = r.frames.filter((f) => f > 25).length / r.frames.length;
   test.info().annotations.push({

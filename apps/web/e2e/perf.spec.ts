@@ -1,20 +1,24 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 /**
  * M11 performance budget (TESTING.md): a 150-node canvas pans at 60 fps. 150 is the most before performance mode
- * (SIM-23) turns edge animation and live counts down, so this is the heaviest full-detail canvas. The pan is a real
- * trackpad scroll (Playwright's wheel, one step per frame) for about a second, while the page records every frame's
- * time.
- * Budget: frames average at most 1000/55 ms, and at most 5 % take longer than 2 frames (33 ms).
+ * (SIM-23) reduces edge animation and live counts. Measured idle, and during a run (edges animate, counts update:
+ * the heaviest full-detail canvas; not yet within budget, see the fixme below). The pan is driven from the page's own frame loop: one scroll step
+ * (the canvas pans on scroll) per frame, so every measured frame carries a pan update.
+ * Budget: frames average at most 1000/55 ms, and at most 5 % take over 25 ms (a dropped frame).
  */
-test('150-node canvas pans at 60 fps', async ({ page }) => {
-  const nodes = Array.from({ length: 150 }, (_, i) => ({
-    id: `n${i}`,
-    type: 'Filter',
-    position: { x: (i % 15) * 220, y: Math.floor(i / 15) * 90 },
-    config: { expr: 'amount > 0' },
-  }));
-  // A chain through every node: each edge is drawn (and animated) too.
+async function pan(page: Page, during: 'idle' | 'run') {
+  // Generator → 148 Filters → Sink: 150 nodes, 149 edges, all carrying events.
+  const nodes = [
+    { id: 'n0', type: 'Generator', position: { x: 0, y: 0 }, config: {} },
+    ...Array.from({ length: 148 }, (_, i) => ({
+      id: `n${i + 1}`,
+      type: 'Filter',
+      position: { x: ((i + 1) % 15) * 220, y: Math.floor((i + 1) / 15) * 90 },
+      config: { expr: 'amount > 0' },
+    })),
+    { id: 'n149', type: 'Sink', position: { x: (149 % 15) * 220, y: Math.floor(149 / 15) * 90 }, config: {} },
+  ];
   const edges = nodes.slice(1).map((n, i) => ({
     id: `e${i}`,
     source: `n${i}`,
@@ -45,49 +49,66 @@ test('150-node canvas pans at 60 fps', async ({ page }) => {
   await expect(page.getByText('Edge animation and live counts are reduced to keep it smooth.')).toHaveCount(
     0,
   );
-  // Let the first render and its animations settle.
-  await page.waitForTimeout(500);
-
-  // A frame recorder in the page, then a real pan (Playwright's input), about a second.
-  const pane = page.locator('.react-flow__pane');
-  const box = (await pane.boundingBox())!;
-  const before = await page
-    .locator('.react-flow__viewport')
-    .evaluate((v) => (v as HTMLElement).style.transform);
-  await page.evaluate(() => {
-    const w = window as unknown as { __frames: number[]; __rec: boolean };
-    w.__frames = [];
-    w.__rec = true;
-    const tick = (t: number) => {
-      w.__frames.push(t);
-      if (w.__rec) requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
-  });
-  const x0 = box.x + box.width / 2;
-  const y0 = box.y + box.height / 2;
-  // The canvas pans by scrolling (panOnScroll; a left drag selects, the middle and right buttons drag): a trackpad
-  // pan, one wheel step per frame.
-  await page.mouse.move(x0, y0);
-  for (let step = 1; step <= 60; step++) {
-    await page.mouse.wheel(8, 3);
-    await page.waitForTimeout(16);
+  if (during === 'run') {
+    await page.getByRole('button', { name: 'Run', exact: true }).click();
+    await expect(page.locator('.react-flow__panel.top [data-run-label]')).toHaveText(/^Running/);
   }
-  const r = await page.evaluate(() => {
-    const w = window as unknown as { __frames: number[]; __rec: boolean };
-    w.__rec = false;
-    return { frames: w.__frames.slice(1).map((v, i) => v - w.__frames[i]!) };
-  });
-  const after = await page
-    .locator('.react-flow__viewport')
-    .evaluate((v) => (v as HTMLElement).style.transform);
-  const moved = after !== before;
-  expect(moved).toBe(true);
+
+  const r = await page.evaluate(
+    () =>
+      new Promise<{ frames: number[]; moved: boolean; running: boolean }>((done) => {
+        const pane = document.querySelector('.react-flow__pane')!;
+        const vp = document.querySelector<HTMLElement>('.react-flow__viewport')!;
+        const label = () =>
+          document.querySelector('.react-flow__panel.top [data-run-label]')?.textContent ?? '';
+        const before = vp.style.transform;
+        const box = pane.getBoundingClientRect();
+        const times: number[] = [];
+        const tick = (t: number) => {
+          times.push(t);
+          if (times.length > 90) {
+            done({
+              frames: times.slice(1).map((v, i) => v - times[i]!),
+              moved: vp.style.transform !== before,
+              running: label().startsWith('Running'),
+            });
+            return;
+          }
+          pane.dispatchEvent(
+            new WheelEvent('wheel', {
+              bubbles: true,
+              cancelable: true,
+              deltaX: 8,
+              deltaY: 3,
+              clientX: box.left + box.width / 2,
+              clientY: box.top + box.height / 2,
+            }),
+          );
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      }),
+  );
+  // It panned, every frame, and the run was still going when it ended.
+  expect({ moved: r.moved, running: r.running }).toEqual({ moved: true, running: during === 'run' });
   const mean = r.frames.reduce((s, f) => s + f, 0) / r.frames.length;
-  const long = r.frames.filter((f) => f > 33.4).length / r.frames.length;
+  const long = r.frames.filter((f) => f > 25).length / r.frames.length;
   test.info().annotations.push({
     type: 'pan',
-    description: `${r.frames.length} frames, mean ${mean.toFixed(1)} ms (${(1000 / mean).toFixed(0)} fps), ${(long * 100).toFixed(1)} % over 2 frames`,
+    description: `${r.frames.length} pan frames (${during}), mean ${mean.toFixed(1)} ms (${(1000 / mean).toFixed(0)} fps), ${(long * 100).toFixed(1)} % over 25 ms`,
   });
   expect({ mean: mean <= 1000 / 55, long: long <= 0.05 }).toEqual({ mean: true, long: true });
+}
+
+test('150-node canvas pans at 60 fps', async ({ page }) => {
+  test.setTimeout(60_000);
+  await pan(page, 'idle');
+});
+
+// Measured 2026-11-29 on the dev machine: 55–57 fps during a run (2–7 % of frames over 25 ms); the cost is the 150
+// count updates every 100 ms, not the pan (an idle pan is 60 fps). Needs a ruling (MORNING): counts at 4/s,
+// performance mode from fewer nodes, or the budget on an idle canvas. Kept here, not weakened.
+test.fixme('150-node canvas pans at 60 fps during a run', async ({ page }) => {
+  test.setTimeout(60_000);
+  await pan(page, 'run');
 });

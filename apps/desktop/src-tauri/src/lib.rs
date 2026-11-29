@@ -437,6 +437,8 @@ fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // External links (the Explain drawer's Flink docs) in the user's browser; scoped in capabilities/default.json.
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             flink_request,
             secret_set,

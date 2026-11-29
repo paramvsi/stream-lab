@@ -2,6 +2,8 @@ import { CHAPTERS, termById } from '@sl/course';
 import { Button, Drawer } from '@sl/ui';
 import { Lightbulb } from 'lucide-react';
 import { useState } from 'react';
+import { AppError, ErrorBanner } from '@sl/errors';
+import { inTauri, openExternal } from './tauri';
 
 /**
  * JOB-10 / board D08f: "Explain" on a warning signal. A drawer with the course's own words for the concept
@@ -9,11 +11,19 @@ import { useState } from 'react';
  * docs page.
  * `tries`: D08f's "What to try" (ruled 2026-11-18: short hints from the Flink docs, worded by the caller).
  * ponytail: the chapter link opens nothing yet (the site's address is not decided): it names the chapter.
- * ponytail: the docs link is target=_blank, which a browser opens; the Tauri WebView needs the shell plugin's open
- * (an external link there is otherwise a dead click): wire it with the Tauri shell (MORNING).
+ * The docs link: target=_blank in a browser; in the shell, the opener plugin (a WebView does not open it), and a
+ * failure is LINK-OPEN-FAILED in the drawer, with Try again.
  */
 export function Explain({ term: id, label, tries = [] }: { term: string; label: string; tries?: string[] }) {
   const [open, setOpen] = useState(false);
+  // LINK-OPEN-FAILED shows in the drawer: the modal hides everything outside it (toasts too) from screen readers.
+  const [linkError, setLinkError] = useState<AppError | null>(null);
+  function openDocs(url: string) {
+    setLinkError(null);
+    void openExternal(url).catch((e: unknown) =>
+      setLinkError(e instanceof AppError ? e : new AppError('LINK-OPEN-FAILED', { url }, e)),
+    );
+  }
   const term = termById(id);
   if (!term) return null;
   const chapter = term.chapter ? CHAPTERS.find((c) => c.id === term.chapter) : undefined;
@@ -39,10 +49,22 @@ export function Explain({ term: id, label, tries = [] }: { term: string; label: 
             </>
           )}
           {chapter && <p className="m-0 text-muted">In the course: {chapter.title}</p>}
+          {linkError && (
+            <ErrorBanner
+              error={linkError}
+              handles={new Set(['Try again'])}
+              onAction={() => openDocs(String(linkError.params.url))}
+            />
+          )}
           <a
             href={term.docs}
             target="_blank"
             rel="noreferrer"
+            onClick={(e) => {
+              if (!inTauri()) return;
+              e.preventDefault();
+              openDocs(term.docs);
+            }}
             className="sl-focus w-fit text-rose-700 underline"
           >
             Flink docs: {term.name}

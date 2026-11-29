@@ -58,3 +58,16 @@ describe('deleteSecrets', () => {
     expect((e as AppError).params).toEqual({ conn: 'payments-prod' });
   });
 });
+
+describe('openExternal', () => {
+  it('a refusal is LINK-OPEN-FAILED naming the link', async () => {
+    vi.doMock('@tauri-apps/plugin-opener', () => ({
+      openUrl: vi.fn().mockRejectedValue('not allowed by scope'),
+    }));
+    const { openExternal } = await import('./tauri');
+    const e = await openExternal('https://nightlies.apache.org/flink/x').catch((x: unknown) => x);
+    expect((e as AppError).code).toBe('LINK-OPEN-FAILED');
+    expect((e as AppError).params).toEqual({ url: 'https://nightlies.apache.org/flink/x' });
+    vi.doUnmock('@tauri-apps/plugin-opener');
+  });
+});

@@ -1,7 +1,17 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least privilege (ARCHITECTURE.md): the app's own commands only; saved connections by its own commands; no http, fs or shell plugin.",
+  "description": "Least privilege (ARCHITECTURE.md): the app's own commands only, and opening Flink's docs pages in the browser; no http, fs or shell plugin.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        {
+          "url": "https://nightlies.apache.org/flink/*"
+        }
+      ]
+    }
+  ]
 }

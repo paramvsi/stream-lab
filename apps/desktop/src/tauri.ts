@@ -46,3 +46,16 @@ export async function deleteSecrets(conn: string, keys: string[], call: Invoke =
   for (const key of keys) await call('secret_delete', { key }).catch((e: unknown) => failed.push(e));
   if (failed.length) throw new AppError('CONN-KEYCHAIN-DELETE', { conn }, failed[0]);
 }
+
+/**
+ * An external link in the user's browser (a WebView does not open target=_blank). Scoped in the capability to Flink's
+ * docs pages; a failure is LINK-OPEN-FAILED.
+ */
+export async function openExternal(url: string): Promise<void> {
+  const { openUrl } = await import('@tauri-apps/plugin-opener');
+  try {
+    await openUrl(url);
+  } catch (e) {
+    throw new AppError('LINK-OPEN-FAILED', { url }, e);
+  }
+}

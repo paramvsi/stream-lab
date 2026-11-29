@@ -102,3 +102,41 @@ describe('audit of 5262532', () => {
     expect(within(d).queryByText(/could not open/)).toBeNull();
   });
 });
+
+describe('audit of 5607a54', () => {
+  beforeEach(() => {
+    shell.openExternal.mockReset();
+    shell.inTauri.mockReturnValue(true);
+  });
+  const url = () => termById('backpressure')!.docs;
+  it('#1 the latest attempt wins: an older one failing after a newer one opened the page shows nothing', async () => {
+    const link = await show();
+    let failOld: (e: unknown) => void = () => {};
+    shell.openExternal
+      .mockImplementationOnce(() => new Promise((_, j) => (failOld = j)))
+      .mockResolvedValueOnce(undefined);
+    fireEvent.click(link);
+    fireEvent.click(link);
+    await new Promise((r) => setTimeout(r, 10));
+    failOld(new AppError('LINK-OPEN-FAILED', { url: url() }));
+    // The banner fills its live region a frame after it mounts: give it time to appear if it were going to.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/could not open/)).toBeNull();
+  });
+  it('#2 success does not take focus from where the user moved it', async () => {
+    shell.openExternal.mockRejectedValueOnce(new AppError('LINK-OPEN-FAILED', { url: url() }));
+    fireEvent.click(await show());
+    const d = screen.getByRole('dialog', { name: 'Backpressure' });
+    const again = await within(d).findByRole('button', { name: 'Try again' });
+    let ok: () => void = () => {};
+    shell.openExternal.mockImplementationOnce(() => new Promise<void>((r) => (ok = r)));
+    again.focus();
+    await userEvent.keyboard('{Enter}');
+    const close = within(d).getByRole('button', { name: /Close/ });
+    close.focus();
+    ok();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(close).toHaveFocus();
+  });
+});

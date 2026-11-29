@@ -17,30 +17,32 @@ import { inTauri, openExternal } from './tauri';
 export function Explain({ term: id, label, tries = [] }: { term: string; label: string; tries?: string[] }) {
   const [open, setOpen] = useState(false);
   // LINK-OPEN-FAILED shows in the drawer: the modal hides everything outside it (toasts too) from screen readers.
-  // It belongs to this opening of the drawer: closing clears it, and an answer that comes after a close is dropped.
-  // The banner (and its focused Try again) stays while a retry runs; on success focus goes to the link.
+  // Only the latest attempt counts (Try again and a click can overlap), and none after a close (it belongs to that
+  // opening). The banner (and its focused Try again) stays while a retry runs; on success, focus goes to the link
+  // only if it was lost with the banner (on the drawer or the page), never taken from where the user moved it.
   const [linkError, setLinkError] = useState<AppError | null>(null);
-  const opening = useRef(0);
+  const attempt = useRef(0);
   const link = useRef<HTMLAnchorElement>(null);
   const change = (o: boolean) => {
     if (!o) {
-      opening.current++;
+      attempt.current++;
       setLinkError(null);
     }
     setOpen(o);
   };
   function openDocs(url: string) {
-    const mine = opening.current;
+    const mine = ++attempt.current;
     openExternal(url).then(
       () => {
-        if (mine !== opening.current) return;
-        setLinkError((was) => {
-          if (was) requestAnimationFrame(() => link.current?.focus());
-          return null;
+        if (mine !== attempt.current) return;
+        setLinkError(null);
+        requestAnimationFrame(() => {
+          const a = document.activeElement;
+          if (!a || a === document.body || a.getAttribute('role') === 'dialog') link.current?.focus();
         });
       },
       (e: unknown) => {
-        if (mine !== opening.current) return;
+        if (mine !== attempt.current) return;
         setLinkError(e instanceof AppError ? e : new AppError('LINK-OPEN-FAILED', { url }, e));
       },
     );

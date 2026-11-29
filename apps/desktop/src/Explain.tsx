@@ -2,6 +2,7 @@ import { CHAPTERS, termById } from '@sl/course';
 import { Button, Drawer } from '@sl/ui';
 import { Lightbulb } from 'lucide-react';
 import { useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { AppError, ErrorBanner } from '@sl/errors';
 import { inTauri, openExternal } from './tauri';
 
@@ -19,10 +20,11 @@ export function Explain({ term: id, label, tries = [] }: { term: string; label: 
   // LINK-OPEN-FAILED shows in the drawer: the modal hides everything outside it (toasts too) from screen readers.
   // Only the latest attempt counts (Try again and a click can overlap), and none after a close (it belongs to that
   // opening). The banner (and its focused Try again) stays while a retry runs; on success, focus goes to the link
-  // only if it was lost with the banner (on the drawer or the page), never taken from where the user moved it.
+  // only if it would be lost with the banner, never taken from where the user moved it.
   const [linkError, setLinkError] = useState<AppError | null>(null);
   const attempt = useRef(0);
   const link = useRef<HTMLAnchorElement>(null);
+  const banner = useRef<HTMLDivElement>(null);
   const change = (o: boolean) => {
     if (!o) {
       attempt.current++;
@@ -35,11 +37,13 @@ export function Explain({ term: id, label, tries = [] }: { term: string; label: 
     openExternal(url).then(
       () => {
         if (mine !== attempt.current) return;
-        setLinkError(null);
-        requestAnimationFrame(() => {
-          const a = document.activeElement;
-          if (!a || a === document.body || a.getAttribute('role') === 'dialog') link.current?.focus();
-        });
+        // Decided before the banner goes (a later check races React's render): focus in the banner, on the
+        // drawer or on the page is lost with it; anywhere else the user put it, it stays.
+        const a = document.activeElement;
+        const lost =
+          !a || a === document.body || a.getAttribute('role') === 'dialog' || !!banner.current?.contains(a);
+        flushSync(() => setLinkError(null));
+        if (lost) link.current?.focus();
       },
       (e: unknown) => {
         if (mine !== attempt.current) return;
@@ -73,11 +77,13 @@ export function Explain({ term: id, label, tries = [] }: { term: string; label: 
           )}
           {chapter && <p className="m-0 text-muted">In the course: {chapter.title}</p>}
           {linkError && (
-            <ErrorBanner
-              error={linkError}
-              handles={new Set(['Try again'])}
-              onAction={() => openDocs(String(linkError.params.url))}
-            />
+            <div ref={banner}>
+              <ErrorBanner
+                error={linkError}
+                handles={new Set(['Try again'])}
+                onAction={() => openDocs(String(linkError.params.url))}
+              />
+            </div>
           )}
           <a
             ref={link}

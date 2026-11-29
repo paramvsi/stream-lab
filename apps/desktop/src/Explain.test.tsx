@@ -1,7 +1,7 @@
 import { AppError } from '@sl/errors';
 import { termById } from '@sl/course';
 import { ToastProvider, TooltipProvider } from '@sl/ui';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -138,5 +138,30 @@ describe('audit of 5607a54', () => {
     ok();
     await new Promise((r) => setTimeout(r, 50));
     expect(close).toHaveFocus();
+  });
+});
+
+describe('audit of 19bd8fb #3', () => {
+  beforeEach(() => {
+    shell.openExternal.mockReset();
+    shell.inTauri.mockReturnValue(true);
+  });
+  it('focus moves to the link as the retry succeeds, in the same task (no frame for a render to race)', async () => {
+    shell.openExternal.mockRejectedValueOnce(
+      new AppError('LINK-OPEN-FAILED', { url: termById('backpressure')!.docs }),
+    );
+    fireEvent.click(await show());
+    const d = screen.getByRole('dialog', { name: 'Backpressure' });
+    const again = await within(d).findByRole('button', { name: 'Try again' });
+    let ok: () => void = () => {};
+    shell.openExternal.mockImplementationOnce(() => new Promise<void>((r) => (ok = r)));
+    again.focus();
+    fireEvent.click(again);
+    await act(async () => {
+      ok();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(d).getByRole('link', { name: /Flink docs/ })).toHaveFocus();
   });
 });

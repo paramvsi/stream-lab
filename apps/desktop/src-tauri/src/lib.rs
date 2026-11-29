@@ -419,21 +419,45 @@ fn connections_write(app: tauri::AppHandle, text: String) -> Result<(), String> 
 }
 
 fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Per process (two app windows never share one), and flushed to disk before the rename: after a power cut the
-    // file is the old one or the new one, never an empty one.
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(name);
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
+    // A temporary beside the target (same filesystem, so the rename is atomic), flushed before the rename: after a
+    // power cut the file is the old one or the new one, never an empty one. Its name is new (process id and a
+    // counter) and created with create_new, so it never overwrites an existing file; on any failure it is removed,
+    // so nothing is left in the user's folder.
+    let (tmp, mut f) = loop {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = path.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let done = f
+        .write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            std::fs::rename(&tmp, path)
+        });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp); // best effort: the write's own error is the one reported
     }
-    std::fs::rename(&tmp, path)
+    done
 }
 
 /// Save as… (D18 Download, D03c Export): the native dialog, then the text written where the user chose. Ok(None):
@@ -588,14 +612,43 @@ mod tests {
         write_atomic(&p, "[1]").unwrap();
         write_atomic(&p, "[2]").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "[2]");
-        assert!(!dir
-            .join(format!("connections.json.{}.tmp", std::process::id()))
-            .exists());
+        // No temporary left behind.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // Any file name: the temporary keeps the whole name (a .log stays a .log, plus the suffix).
         let log = dir.join("jobmanager.log");
         write_atomic(&log, "x").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "x");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_never_overwrites_an_existing_file_and_leaves_nothing_on_failure() {
+        let dir = std::env::temp_dir().join(format!("sl-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file that happens to have a temporary-looking name is never touched.
+        // (The counter is shared with tests running in parallel: decoys for its first 50 values.)
+        let decoys: Vec<_> = (0..50)
+            .map(|n| dir.join(format!("out.txt.{}.{n}.tmp", std::process::id())))
+            .collect();
+        for d in &decoys {
+            std::fs::write(d, "keep").unwrap();
+        }
+        write_atomic(&dir.join("out.txt"), "new").unwrap();
+        for d in &decoys {
+            assert_eq!(std::fs::read_to_string(d).unwrap(), "keep");
+        }
+        // The rename fails (the target is a directory): the error comes back and no temporary is left.
+        let target = dir.join("busy");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("x"), "").unwrap();
+        assert!(write_atomic(&target, "y").is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("busy.") && n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

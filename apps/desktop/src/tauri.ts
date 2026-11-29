@@ -59,3 +59,28 @@ export async function openExternal(url: string): Promise<void> {
     throw new AppError('LINK-OPEN-FAILED', { url }, e);
   }
 }
+
+/**
+ * Save as… (D18 Download, D03c Export). In the shell: the native dialog and the write, in Rust (save_text); the
+ * webview gets no file access. Resolves to where it was saved, or null when the user cancelled; a failure is
+ * FILE-SAVE-FAILED. In a plain browser: a download of a blob (the browser asks, or saves to Downloads).
+ */
+export async function saveFile(
+  name: string,
+  text: string,
+  type: string,
+  call: Invoke = invoke,
+): Promise<string | null> {
+  if (!inTauri()) {
+    const url = URL.createObjectURL(new Blob([text], { type }));
+    Object.assign(document.createElement('a'), { href: url, download: name }).click();
+    // Revoked a moment later: some engines cancel a download whose URL is revoked straight after the click.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return name;
+  }
+  try {
+    return (await call('save_text', { name, text })) as string | null;
+  } catch (e) {
+    throw new AppError('FILE-SAVE-FAILED', { file: name }, e);
+  }
+}

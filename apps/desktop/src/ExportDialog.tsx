@@ -1,12 +1,14 @@
+import { AppError, ErrorBanner } from '@sl/errors';
 import { exportConnections, type Connection } from '@sl/flink';
 import { Button, Dialog } from '@sl/ui';
 import { Download } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { saveFile } from './tauri';
 
 /**
  * CONN-08 export (board D03c): which connections go into the file (each on by default), then Save file. The file
- * never holds tokens, passwords or keys (exportConnections). ponytail: saved with an <a download> on a blob URL,
- * which works in a browser; the Tauri build saves with the dialog and fs plugins instead (MORNING).
+ * never holds tokens, passwords or keys (exportConnections). Saved through Save as… in the shell (a download in a
+ * browser): cancelled, the dialog stays; a failure is FILE-SAVE-FAILED inside the dialog (a modal hides toasts).
  */
 export function ExportDialog({
   open,
@@ -19,41 +21,51 @@ export function ExportDialog({
 }) {
   const [off, setOff] = useState<Set<string>>(new Set());
   const chosen = connections.filter((c) => !off.has(c.id));
-  const save = () => {
-    const url = URL.createObjectURL(new Blob([exportConnections(chosen)], { type: 'application/json' }));
-    const a = Object.assign(document.createElement('a'), {
-      href: url,
-      download: 'streamlab-connections.json',
-    });
-    a.click();
-    // Revoked a moment later: some engines cancel a download whose URL is revoked straight after the click.
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setOff(new Set());
+  const [error, setError] = useState<AppError | null>(null);
+  const [saving, setSaving] = useState(false);
+  // An answer after the dialog closed (or after a newer Save) is not shown.
+  const attempt = useRef(0);
+  const close = () => {
+    attempt.current++;
+    setOff(new Set()); // every connection on again next time (board D03c)
+    setError(null);
+    setSaving(false);
     onOpenChange(false);
+  };
+  const save = () => {
+    const mine = ++attempt.current;
+    setSaving(true);
+    saveFile('streamlab-connections.json', exportConnections(chosen), 'application/json').then(
+      (where) => {
+        if (mine !== attempt.current) return;
+        setSaving(false);
+        if (where !== null) close();
+      },
+      (e: unknown) => {
+        if (mine !== attempt.current) return;
+        setSaving(false);
+        setError(
+          e instanceof AppError
+            ? e
+            : new AppError('FILE-SAVE-FAILED', { file: 'streamlab-connections.json' }, e),
+        );
+      },
+    );
   };
   return (
     <Dialog
       open={open}
-      onOpenChange={(o) => {
-        if (!o) setOff(new Set()); // every connection on again next time (board D03c)
-        onOpenChange(o);
-      }}
+      onOpenChange={(o) => (o ? onOpenChange(true) : close())}
       title="Export connections"
       width={520}
       footer={
         <>
-          <Button
-            onClick={() => {
-              setOff(new Set());
-              onOpenChange(false);
-            }}
-          >
-            Cancel
-          </Button>
+          <Button onClick={close}>Cancel</Button>
           <Button
             variant="primary"
             icon={<Download size={16} aria-hidden="true" />}
             onClick={save}
+            loading={saving}
             {...(chosen.length ? {} : { disabledReason: 'Choose at least one connection.' })}
           >
             Save file
@@ -61,6 +73,7 @@ export function ExportDialog({
         </>
       }
     >
+      {error && <ErrorBanner error={error} handles={new Set(['Try again'])} onAction={save} />}
       <p className="m-0">
         Exports names, addresses and settings as JSON. Tokens, passwords and keys are never exported.
       </p>

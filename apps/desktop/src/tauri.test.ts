@@ -71,3 +71,30 @@ describe('openExternal', () => {
     vi.doUnmock('@tauri-apps/plugin-opener');
   });
 });
+
+describe('saveFile (Save as… in the shell)', () => {
+  const inShell = async (fn: () => Promise<void>) => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      await fn();
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
+  };
+  it('asks Rust (save_text) with the name and text; a cancel is null; a failure is FILE-SAVE-FAILED', () =>
+    inShell(async () => {
+      const call = vi.fn().mockResolvedValueOnce('/Users/x/Downloads/jm.log').mockResolvedValueOnce(null);
+      const { saveFile } = await import('./tauri');
+      await expect(saveFile('jm.log', 'line', 'text/plain', call)).resolves.toBe('/Users/x/Downloads/jm.log');
+      expect(call).toHaveBeenCalledWith('save_text', { name: 'jm.log', text: 'line' });
+      await expect(saveFile('jm.log', 'line', 'text/plain', call)).resolves.toBeNull();
+      const e = await saveFile(
+        'jm.log',
+        'line',
+        'text/plain',
+        vi.fn().mockRejectedValue('Permission denied'),
+      ).catch((x: unknown) => x);
+      expect((e as AppError).code).toBe('FILE-SAVE-FAILED');
+      expect((e as AppError).params).toEqual({ file: 'jm.log' });
+    }));
+});

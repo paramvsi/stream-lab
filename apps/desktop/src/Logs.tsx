@@ -1,4 +1,4 @@
-import { AppError, ErrorBanner, present } from '@sl/errors';
+import { AppError, ErrorBanner, present, useErrorToast } from '@sl/errors';
 import {
   atLeast,
   getJmLog,
@@ -21,6 +21,7 @@ import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useSt
 import { useScreenHeading } from './focus';
 import { size } from './format';
 import { filterLinesBounded, makeFilterWorker, type FilterWorker } from './logFilter';
+import { saveFile } from './tauri';
 
 type Level = 'all' | 'warn' | 'error';
 const LEVELS: { value: Level; label: string }[] = [
@@ -280,16 +281,23 @@ export function Logs({
     return () => clearInterval(t);
   }, [follow, name, big, ready, proc, http, c.name]);
   const followWhy = useId();
-  // D18 Download: the whole file as served (also over 50 MB, where 5,000 lines show).
-  // ponytail: an <a download> on a blob URL, as Export does; a native Save as… (Tauri dialog and fs plugins) is
-  // for when the Tauri shell exists (MORNING).
+  // D18 Download: the whole file as served (also over 50 MB, where 5,000 lines show), through Save as… in the shell
+  // (a download in a browser). A failure is a FILE-SAVE-FAILED toast; Try again saves that text again.
+  const saveToast = useErrorToast((label, e) => {
+    if (label === 'Try again') retrySave.current.get(e)?.();
+  });
+  const retrySave = useRef(new WeakMap<AppError, () => void>());
   const download = () => {
     if (text === null || !name) return;
-    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
     const saved = savedLogName(c.name, proc, name);
-    Object.assign(document.createElement('a'), { href: url, download: saved }).click();
-    // Revoked a moment later: some engines cancel a download whose URL is revoked straight after the click.
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const body = text;
+    const attempt = () =>
+      void saveFile(saved, body, 'text/plain').catch((e: unknown) => {
+        const err = e instanceof AppError ? e : new AppError('FILE-SAVE-FAILED', { file: saved }, e);
+        retrySave.current.set(err, attempt);
+        saveToast(err);
+      });
+    attempt();
   };
   // Split and parsed once per file; filtered per level and search.
   const parsed = useMemo(() => {

@@ -424,7 +424,9 @@ fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     }
     // Per process (two app windows never share one), and flushed to disk before the rename: after a power cut the
     // file is the old one or the new one, never an empty one.
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
@@ -434,17 +436,43 @@ fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Save as… (D18 Download, D03c Export): the native dialog, then the text written where the user chose. Ok(None):
+/// cancelled. The error is the OS's text (JS shows FILE-SAVE-FAILED, not this text).
+#[tauri::command]
+async fn save_text(
+    app: tauri::AppHandle,
+    name: String,
+    text: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    // Blocking is fine here: an async command runs off the main thread.
+    let Some(chosen) = app
+        .dialog()
+        .file()
+        .set_file_name(&name)
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = chosen.into_path().map_err(|e| e.to_string())?;
+    write_atomic(&path, &text).map_err(|e| e.to_string())?;
+    Ok(Some(path.display().to_string()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         // External links (the Explain drawer's Flink docs) in the user's browser; scoped in capabilities/default.json.
         .plugin(tauri_plugin_opener::init())
+        // The native Save dialog, used from Rust only (save_text): the webview gets no file access.
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             flink_request,
             secret_set,
             secret_delete,
             connections_read,
-            connections_write
+            connections_write,
+            save_text
         ])
         .run(tauri::generate_context!())
         .expect("error while running Stream Lab");
@@ -560,9 +588,14 @@ mod tests {
         write_atomic(&p, "[1]").unwrap();
         write_atomic(&p, "[2]").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "[2]");
-        assert!(!p
-            .with_extension(format!("json.{}.tmp", std::process::id()))
+        assert!(!dir
+            .join(format!("connections.json.{}.tmp", std::process::id()))
             .exists());
+        // Any file name: the temporary keeps the whole name (a .log stays a .log, plus the suffix).
+        let log = dir.join("jobmanager.log");
+        write_atomic(&log, "x").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "x");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

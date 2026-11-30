@@ -232,6 +232,16 @@ fn kind_of(chain: &str, host: &str, port: Option<u16>, proxy: Option<&str>) -> F
             ..Failure::new("tls_untrusted", host)
         };
     }
+    // The server wants a client certificate and none was sent (measured: rustls "AlertReceived(CertificateRequired)"
+    // from openssl s_server -Verify 1). Under TLS 1.3 the alert can also arrive as a bare close (then CONN-IO).
+    if chain.contains("certificaterequired") {
+        return Failure {
+            reason: Some(
+                "the server asks for a client certificate: use a certificate login (mTLS)".into(),
+            ),
+            ..Failure::new("tls_other", host)
+        };
+    }
     // The server presents a CA certificate as its own (measured: `openssl req -x509` makes CA:TRUE by default). Trusting
     // it would not help (webpki refuses a CA as an end entity): the server needs a leaf certificate.
     if chain.contains("causedasendentity") {
@@ -1329,6 +1339,15 @@ mod tests {
             "tls_other"
         );
         assert_eq!(k("connection reset by peer", None), "io");
+        // rustls's Display for AlertReceived (error.rs: "received fatal alert: {alert:?}"), lowercased by the chain.
+        let f = kind_of(
+            "client error (sendrequest) connection error received fatal alert: certificaterequired",
+            "h",
+            None,
+            None,
+        );
+        assert_eq!(f.kind, "tls_other");
+        assert!(f.reason.unwrap().contains("client certificate"));
         // Measured against openssl s_server with a default `req -x509` certificate.
         let f = kind_of(
             "client error (connect) invalid peer certificate: other(othererror(causedasendentity))",

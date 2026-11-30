@@ -159,11 +159,11 @@ fn join(base: &str, base_path: &str, path: &str) -> String {
     out
 }
 
-/// A reqwest error as its transport kind. The text checks follow hyper/rustls's messages.
-/// Inside CONN-IO's "The connection to {host} failed ({reason})."
+/// Inside CONN-IO's "The connection to {host} failed ({reason})."; "client certificate" is the login's name in the UI.
 const CERT_REQUIRED: &str =
-    "the server got no client certificate it accepts; check the certificate login and its key type";
+    "the server got no client certificate it accepts; check the connection's client certificate and its key type";
 
+/// A reqwest error as its transport kind. The text checks follow hyper/rustls's messages.
 fn classify(
     e: &reqwest::Error,
     host: &str,
@@ -1352,7 +1352,11 @@ mod tests {
             None,
         );
         assert_eq!(f.kind, "tls_other");
-        assert_eq!(f.reason.as_deref(), Some(CERT_REQUIRED));
+        // The literal words (not the const), so a change to what users read is a test change too.
+        assert_eq!(
+            f.reason.as_deref(),
+            Some("the server got no client certificate it accepts; check the connection's client certificate and its key type")
+        );
         // Measured against openssl s_server with a default `req -x509` certificate.
         let f = kind_of(
             "client error (connect) invalid peer certificate: other(othererror(causedasendentity))",

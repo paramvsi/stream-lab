@@ -31,4 +31,3 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --ignored       
 ```
 
 `StateMachineExample.jar` is not a good fixture here: its print sink declines every checkpoint, so it restarts in a loop.
-

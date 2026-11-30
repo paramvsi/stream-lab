@@ -233,14 +233,19 @@ fn kind_of(chain: &str, host: &str, port: Option<u16>, proxy: Option<&str>) -> F
         };
     }
     // rustls on a port that does not speak TLS (https:// to an http server), as measured against a real Flink:
-    // "received corrupt message of type invalidcontenttype".
-    if chain.contains("corrupt message") || chain.contains("invalidcontenttype") {
+    // "received corrupt message of type invalidcontenttype". Only that type: rustls words ~30 malformed-handshake
+    // errors as "corrupt message of type …", and those come from real TLS peers (the generic TLS reason below).
+    if chain.contains("invalidcontenttype") {
         return Failure {
             reason: Some("the server did not answer with TLS: check http:// or https://".into()),
             ..Failure::new("tls_other", host)
         };
     }
-    if chain.contains("tls") || chain.contains("certificate") || chain.contains("handshake") {
+    if chain.contains("tls")
+        || chain.contains("certificate")
+        || chain.contains("handshake")
+        || chain.contains("corrupt message")
+    {
         return Failure {
             reason: Some("TLS handshake failed".into()),
             ..Failure::new("tls_other", host)
@@ -503,6 +508,10 @@ async fn flink_request(
         }
     }
     let mut proxy_url = None;
+    // Direct means direct: reqwest would otherwise use HTTP(S)_PROXY from the environment, even for localhost.
+    if let Transport::Direct = &conn.transport {
+        b = b.no_proxy();
+    }
     if let Transport::Proxy { url: p, user } = &conn.transport {
         let mut px =
             reqwest::Proxy::all(p).map_err(|_| Failure::io(&host, "invalid proxy address"))?;
@@ -1106,6 +1115,24 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_connection_ignores_proxy_settings_in_the_environment() {
+        // The one-shot server answers; a proxy variable pointing at a closed port would make this "refused".
+        let (port, t) = serve(Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+        // SAFETY: tests in this crate do not read these variables concurrently except through reqwest's builder.
+        unsafe {
+            std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
+            std::env::set_var("http_proxy", "http://127.0.0.1:9");
+        }
+        let r = get(conn(port, r#""headers":[]"#));
+        unsafe {
+            std::env::remove_var("HTTP_PROXY");
+            std::env::remove_var("http_proxy");
+        }
+        assert_eq!(r.unwrap().status, 200);
+        t.join().unwrap();
+    }
+
+    #[test]
     #[ignore = "needs a Flink cluster on localhost:8081 (docker compose -f docker/compose.yml up -d)"]
     fn real_cluster_answers_config_and_overview() {
         let r = real("http://localhost:8081", "/config", 5000).unwrap();
@@ -1190,6 +1217,17 @@ mod tests {
             "tls_other"
         );
         assert_eq!(k("connection reset by peer", None), "io");
+        // Another malformed handshake from a real TLS peer: TLS, but not "this is not TLS".
+        let f = kind_of(
+            "received corrupt message of type TrailingData(ClientHello)",
+            "h",
+            None,
+            None,
+        );
+        assert_eq!(
+            (f.kind, f.reason.as_deref()),
+            ("tls_other", Some("TLS handshake failed"))
+        );
         // rustls's words for https:// to an http port (measured against a real Flink 2.2).
         assert_eq!(
             k(

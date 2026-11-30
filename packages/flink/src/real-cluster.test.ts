@@ -21,7 +21,8 @@ import {
 /**
  * Every reader against a real Flink cluster (docker/compose.yml with a running job), so the zod schemas written from
  * the REST docs meet real responses. Opt-in: FLINK_URL=http://localhost:8081 vitest run packages/flink/src/real-cluster.test.ts
- * (skipped otherwise, and in CI). Needs one RUNNING job, e.g. `flink run -d examples/streaming/TopSpeedWindowing.jar`.
+ * (skipped otherwise, and in CI). Needs one RUNNING job, with checkpointing on, e.g.
+ * `flink run -d -Dexecution.checkpointing.interval=2s examples/streaming/TopSpeedWindowing.jar`.
  */
 // The package has no Node types (it runs in the webview); vitest runs under Node, where process exists.
 const URL_ = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.FLINK_URL;
@@ -34,7 +35,11 @@ const http: FlinkHttp = async (req) => {
   });
   const headers: Record<string, string> = {};
   r.headers.forEach((v, k) => (headers[k.toLowerCase()] = v));
-  return { status: r.status, headers, body: await r.text(), url: r.url };
+  const body = await r.text();
+  // Seen twice within ~25 s of submitting a job, never reproduced on demand: name it when it happens.
+  if (r.status >= 500)
+    console.warn(`[real-cluster] ${req.method} ${req.path}${q} -> ${r.status}: ${body.slice(0, 600)}`);
+  return { status: r.status, headers, body, url: r.url };
 };
 
 describe.skipIf(!URL_)('a real Flink cluster', () => {
@@ -70,10 +75,10 @@ describe.skipIf(!URL_)('a real Flink cluster', () => {
     const run = (await listJobs(http, 'local')).find((j) => j.state === 'RUNNING')!;
     const job = await getJob(http, 'local', run.jid);
     expect(job.vertices.length).toBeGreaterThan(0);
-    await getCheckpoints(http, 'local', run.jid).catch((e: unknown) => {
-      // A job without checkpointing is a real, handled answer (JOB-CKPT-NONE), not a schema failure.
-      expect((e as { code?: string }).code).toBe('JOB-CKPT-NONE');
-    });
+    // The fixture runs with checkpointing on (README): its history holds completed checkpoints, so the record
+    // schema meets real entries (not only an empty list).
+    const cp = await getCheckpoints(http, 'local', run.jid);
+    expect(cp.history.some((c) => c.status === 'COMPLETED' && !c.is_savepoint)).toBe(true);
     await getExceptions(http, 'local', run.jid);
     const v = job.vertices[0]!;
     // Backpressure may have no metrics yet (null); a schema failure would throw API-SHAPE.
@@ -88,7 +93,9 @@ describe.skipIf(!URL_)('a real Flink cluster', () => {
     for (let i = 0; i < 60; i++) {
       const s = await savepointStatus(http, 'local', run.jid, String(rid));
       if (s.done) {
-        expect('location' in s ? s.location : String(s.error.code)).toMatch(/flink-savepoints|SP-/);
+        // It completed: a location in the savepoint folder (a failure is SP-FAILED, and fails here).
+        if (!('location' in s)) throw new Error(`the savepoint failed: ${s.error.code}`);
+        expect(s.location).toMatch(/flink-savepoints/);
         return;
       }
       await new Promise((r) => setTimeout(r, 500));

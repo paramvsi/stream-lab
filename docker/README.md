@@ -23,11 +23,14 @@ Not here yet (added with the milestone that needs them):
 ## Checks against a real cluster (opt-in)
 
 With the cluster up and one running job (`docker exec streamlab-flink-22-jobmanager-1 flink run -d
-/opt/flink/examples/streaming/TopSpeedWindowing.jar`):
+-Dexecution.checkpointing.interval=2s /opt/flink/examples/streaming/TopSpeedWindowing.jar`, checkpointing on):
 
 ```sh
 FLINK_URL=http://localhost:8081 pnpm vitest run packages/flink/src/real-cluster.test.ts   # every reader, Test connection, a savepoint
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --ignored                  # the Rust transport and real failure kinds
 ```
+
+The Rust failure checks assume an ordinary network: `192.0.2.1` (TEST-NET-1) is silently dropped (no route
+reports "unreachable" at once), and `flink.invalid` does not resolve (no resolver that answers every name).
 
 `StateMachineExample.jar` is not a good fixture here: its print sink declines every checkpoint, so it restarts in a loop.

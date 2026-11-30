@@ -236,8 +236,11 @@ fn kind_of(chain: &str, host: &str, port: Option<u16>, proxy: Option<&str>) -> F
     // from openssl s_server -Verify 1). Under TLS 1.3 the alert can also arrive as a bare close (then CONN-IO).
     if chain.contains("certificaterequired") {
         return Failure {
+            // Also sent when a certificate was offered but its key type is not one the server accepts (rustls then
+            // sends none, measured), so the words fit both: no certificate login, or the wrong kind of key.
             reason: Some(
-                "the server asks for a client certificate: use a certificate login (mTLS)".into(),
+                "the server wants a client certificate it accepts: a certificate login (mTLS), with a key type the server takes"
+                    .into(),
             ),
             ..Failure::new("tls_other", host)
         };
@@ -1248,9 +1251,16 @@ mod tests {
         let _ = server.wait();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(with.map(|r| r.status), Ok(200));
+        // The real error, through the app's own classify: ties the certificaterequired branch to the real chain.
+        let e = without.expect_err("the server answered a client without a certificate");
+        let f = classify(&e, "localhost", Some(port), 5, None);
+        assert_eq!(f.kind, "tls_other", "{f:?}");
         assert!(
-            without.is_err(),
-            "the server answered a client without a certificate: {without:?}"
+            f.reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("client certificate"),
+            "{f:?}"
         );
     }
 

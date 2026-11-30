@@ -257,9 +257,10 @@ fn run_token_command(command: &str, timeout: Duration) -> Result<String, String>
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
-        // Raw: Rust's MSVC-style quoting (\") would break a quoted path, which cmd.exe does not unescape.
+        // cmd.exe's own rules, not Rust's MSVC quoting: /S strips exactly the outer pair of quotes and keeps the
+        // command as written (quoted paths, parentheses, several quoted arguments); /D skips AutoRun.
         let mut c = Command::new("cmd");
-        c.arg("/C").raw_arg(command);
+        c.raw_arg("/D /S /C").raw_arg(format!("\"{command}\""));
         c
     };
     #[cfg(not(windows))]
@@ -300,16 +301,20 @@ fn run_token_command(command: &str, timeout: Duration) -> Result<String, String>
             Err(_) => return Err("it could not be waited for".to_string()),
         }
     };
-    let left = timeout.saturating_sub(started.elapsed());
-    let out = rx
-        .recv_timeout(left)
-        .map_err(|_| format!("it did not finish in {} s", timeout.as_secs()))?;
+    // A failure is said at once: its output is not needed (it may wait on a helper that keeps the pipe open).
     if !status.success() {
         return Err(match status.code() {
             Some(c) => format!("it exited with code {c}"),
             None => "it was stopped".to_string(),
         });
     }
+    // At least a moment for the reader, so a command that succeeds just before the deadline is not called late.
+    let left = timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_millis(200));
+    let out = rx
+        .recv_timeout(left)
+        .map_err(|_| format!("it did not finish in {} s", timeout.as_secs()))?;
     let token = out.trim().to_string();
     if token.is_empty() {
         Err("it printed no token".to_string())
@@ -887,6 +892,19 @@ mod tests {
             run_token_command("sleep 5", Duration::from_millis(300)),
             Err("it did not finish in 0 s".to_string())
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_command_that_fails_says_so_at_once_even_with_a_helper_holding_its_output() {
+        let started = std::time::Instant::now();
+        let r = run_token_command("sleep 3 & exit 1", Duration::from_secs(10));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(r, Err("it exited with code 1".to_string()));
     }
 
     #[cfg(not(windows))]

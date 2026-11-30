@@ -92,7 +92,7 @@ pub struct Resp {
 }
 
 /// TransportFailure in packages/flink/src/http.ts.
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Failure {
     kind: &'static str,
@@ -162,6 +162,18 @@ fn join(base: &str, base_path: &str, path: &str) -> String {
 /// Inside CONN-IO's "The connection to {host} failed ({reason})."; "client certificate" is the login's name in the UI.
 const CERT_REQUIRED: &str =
     "the server got no client certificate it accepts; check the connection's client certificate and its key type";
+
+/// CERT_REQUIRED when the login sends no certificate (None, user and password, bearer, token command): there is no
+/// certificate or key type to check, so say what is missing.
+const CERT_REQUIRED_NONE: &str =
+    "the server asks for a client certificate, and this connection does not send one";
+
+fn for_login(mut f: Failure, sends_cert: bool) -> Failure {
+    if !sends_cert && f.reason.as_deref() == Some(CERT_REQUIRED) {
+        f.reason = Some(CERT_REQUIRED_NONE.into());
+    }
+    f
+}
 
 /// A reqwest error as its transport kind. The text checks follow hyper/rustls's messages.
 fn classify(
@@ -241,7 +253,7 @@ fn kind_of(chain: &str, host: &str, port: Option<u16>, proxy: Option<&str>) -> F
     if chain.contains("certificaterequired") {
         return Failure {
             // Also sent when a certificate was offered but its key type is not one the server accepts (rustls then
-            // sends none, measured), so the words fit both: no certificate login, or the wrong kind of key.
+            // sends none, measured). for_login() rewords it when the connection's login sends no certificate at all.
             reason: Some(CERT_REQUIRED.into()),
             ..Failure::new("tls_other", host)
         };
@@ -595,10 +607,12 @@ async fn flink_request(
             };
             rb = rb.header(h.name.trim(), v);
         }
-        let r = rb
-            .send()
-            .await
-            .map_err(|e| classify(&e, &host, port, timeout_ms / 1000, proxy_url.as_deref()))?;
+        let r = rb.send().await.map_err(|e| {
+            for_login(
+                classify(&e, &host, port, timeout_ms / 1000, proxy_url.as_deref()),
+                matches!(auth, Auth::Mtls { .. }),
+            )
+        })?;
         // FLINK_API.md: a token command is re-run when a 401 arrives. The stale token is always dropped; the request
         // is sent again once, and only a GET (a POST is never re-sent automatically: CLAUDE.md).
         if r.status().as_u16() == 401 && matches!(auth, Auth::TokenCommand { .. }) {
@@ -631,10 +645,12 @@ async fn flink_request(
                 .map(|v| (k.as_str().to_lowercase(), v.to_string()))
         })
         .collect();
-    let body = r
-        .text()
-        .await
-        .map_err(|e| classify(&e, &host, port, timeout_ms / 1000, proxy_url.as_deref()))?;
+    let body = r.text().await.map_err(|e| {
+        for_login(
+            classify(&e, &host, port, timeout_ms / 1000, proxy_url.as_deref()),
+            matches!(auth, Auth::Mtls { .. }),
+        )
+    })?;
     Ok(Resp {
         status,
         headers,
@@ -1254,9 +1270,13 @@ mod tests {
         assert_eq!(with.map(|r| r.status), Ok(200));
         // The real error, through the app's own classify: ties the certificaterequired branch to the real chain.
         let e = without.expect_err("the server answered a client without a certificate");
-        let f = classify(&e, "localhost", Some(port), 5, None);
+        let f = for_login(classify(&e, "localhost", Some(port), 5, None), false);
         assert_eq!(f.kind, "tls_other", "{f:?}");
-        assert_eq!(f.reason.as_deref(), Some(CERT_REQUIRED), "{f:?}");
+        assert_eq!(
+            f.reason.as_deref(),
+            Some("the server asks for a client certificate, and this connection does not send one"),
+            "{f:?}"
+        );
     }
 
     #[test]
@@ -1352,6 +1372,16 @@ mod tests {
             None,
         );
         assert_eq!(f.kind, "tls_other");
+        // A login without a certificate is told what is missing, not to check a certificate it does not have.
+        let none = for_login(f.clone(), false);
+        assert_eq!(
+            none.reason.as_deref(),
+            Some("the server asks for a client certificate, and this connection does not send one")
+        );
+        // Other reasons are left alone.
+        let other = for_login(kind_of("tls handshake eof", "h", None, None), false);
+        assert_eq!(other.reason.as_deref(), Some("TLS handshake failed"));
+        let f = for_login(f, true);
         // The literal words (not the const), so a change to what users read is a test change too.
         assert_eq!(
             f.reason.as_deref(),

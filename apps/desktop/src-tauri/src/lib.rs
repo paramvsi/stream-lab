@@ -160,6 +160,10 @@ fn join(base: &str, base_path: &str, path: &str) -> String {
 }
 
 /// A reqwest error as its transport kind. The text checks follow hyper/rustls's messages.
+/// Inside CONN-IO's "The connection to {host} failed ({reason})."
+const CERT_REQUIRED: &str =
+    "the server got no client certificate it accepts; check the certificate login and its key type";
+
 fn classify(
     e: &reqwest::Error,
     host: &str,
@@ -238,10 +242,7 @@ fn kind_of(chain: &str, host: &str, port: Option<u16>, proxy: Option<&str>) -> F
         return Failure {
             // Also sent when a certificate was offered but its key type is not one the server accepts (rustls then
             // sends none, measured), so the words fit both: no certificate login, or the wrong kind of key.
-            reason: Some(
-                "the server wants a client certificate it accepts: a certificate login (mTLS), with a key type the server takes"
-                    .into(),
-            ),
+            reason: Some(CERT_REQUIRED.into()),
             ..Failure::new("tls_other", host)
         };
     }
@@ -1255,13 +1256,7 @@ mod tests {
         let e = without.expect_err("the server answered a client without a certificate");
         let f = classify(&e, "localhost", Some(port), 5, None);
         assert_eq!(f.kind, "tls_other", "{f:?}");
-        assert!(
-            f.reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("client certificate"),
-            "{f:?}"
-        );
+        assert_eq!(f.reason.as_deref(), Some(CERT_REQUIRED), "{f:?}");
     }
 
     #[test]
@@ -1357,7 +1352,7 @@ mod tests {
             None,
         );
         assert_eq!(f.kind, "tls_other");
-        assert!(f.reason.unwrap().contains("client certificate"));
+        assert_eq!(f.reason.as_deref(), Some(CERT_REQUIRED));
         // Measured against openssl s_server with a default `req -x509` certificate.
         let f = kind_of(
             "client error (connect) invalid peer certificate: other(othererror(causedasendentity))",

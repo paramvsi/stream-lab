@@ -1219,16 +1219,29 @@ mod tests {
             serde_json::json!({"type": "mtls", "cert": format!("{fx}/client.crt"),
             "key": format!("{fx}/client.key"), "ca": ca}),
         );
-        // No client certificate: the server ends the handshake.
-        let without = go(serde_json::json!({"type": "none"}));
+        // The server's CA trusted, no client identity (the app has no CA-only login, so reqwest directly): only the
+        // server's demand for a client certificate can fail this, which proves the "with" case used one.
+        let pem = std::fs::read(&ca).unwrap();
+        let without = tauri::async_runtime::block_on(async {
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .no_proxy()
+                .add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap())
+                .build()
+                .unwrap()
+                .get(format!("https://localhost:{port}/"))
+                .send()
+                .await
+                .map(|r| r.status().as_u16())
+        });
         let _ = server.kill();
         let _ = server.wait();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(with.map(|r| r.status), Ok(200));
-        let f = without
-            .err()
-            .expect("the server must refuse a client without a certificate");
-        assert!(f.kind.starts_with("tls") || f.kind == "io", "{f:?}");
+        assert!(
+            without.is_err(),
+            "the server answered a client without a certificate: {without:?}"
+        );
     }
 
     #[test]

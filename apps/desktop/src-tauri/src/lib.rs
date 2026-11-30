@@ -256,8 +256,10 @@ fn run_token_command(command: &str, timeout: Duration) -> Result<String, String>
     use std::process::{Command, Stdio};
     #[cfg(windows)]
     let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        // Raw: Rust's MSVC-style quoting (\") would break a quoted path, which cmd.exe does not unescape.
         let mut c = Command::new("cmd");
-        c.args(["/C", command]);
+        c.arg("/C").raw_arg(command);
         c
     };
     #[cfg(not(windows))]
@@ -273,13 +275,17 @@ fn run_token_command(command: &str, timeout: Duration) -> Result<String, String>
         .spawn()
         .map_err(|_| "it could not be started".to_string())?;
     // Read stdout on its own thread: a command that prints more than a pipe holds would otherwise never finish.
+    // The reader sends what it read over a channel, so the wait for it has the same deadline as the command: a
+    // background child that keeps stdout open (an agent the command started) can not hold the request past it.
+    // ponytail: such a reader thread stays blocked until that child closes the pipe; it holds no lock.
     let mut out_pipe = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut out = String::new();
         if let Some(o) = out_pipe.as_mut() {
             let _ = o.read_to_string(&mut out); // unreadable output is treated as no token, below
         }
-        out
+        let _ = tx.send(out); // the receiver may have given up at the deadline
     });
     let started = std::time::Instant::now();
     let status = loop {
@@ -294,7 +300,10 @@ fn run_token_command(command: &str, timeout: Duration) -> Result<String, String>
             Err(_) => return Err("it could not be waited for".to_string()),
         }
     };
-    let out = reader.join().unwrap_or_default();
+    let left = timeout.saturating_sub(started.elapsed());
+    let out = rx
+        .recv_timeout(left)
+        .map_err(|_| format!("it did not finish in {} s", timeout.as_secs()))?;
     if !status.success() {
         return Err(match status.code() {
             Some(c) => format!("it exited with code {c}"),
@@ -381,16 +390,26 @@ fn mtls(
     both.extend_from_slice(&k);
     let id = reqwest::Identity::from_pem(&both)
         .map_err(|_| bad(key, "the certificate and key do not form a client identity"))?;
+    // reqwest checks the key against the certificate only when a client is built: build one here, so a key that does
+    // not match is named, not reported later as a generic connection failure.
+    reqwest::Client::builder()
+        .identity(id.clone())
+        .build()
+        .map_err(|_| bad(key, "the key does not match the certificate"))?;
     let root = match ca {
         Some(path) if !path.trim().is_empty() => {
             let pem = read(path)?;
             if !has(&pem, b"-----BEGIN CERTIFICATE-----") {
                 return Err(bad(path, "not a PEM certificate"));
             }
-            Some(
-                reqwest::Certificate::from_pem(&pem)
-                    .map_err(|_| bad(path, "not a PEM certificate"))?,
-            )
+            let root = reqwest::Certificate::from_pem(&pem)
+                .map_err(|_| bad(path, "not a PEM certificate"))?;
+            // As for the key: a damaged CA is only found when a client is built.
+            reqwest::Client::builder()
+                .add_root_certificate(root.clone())
+                .build()
+                .map_err(|_| bad(path, "not a usable CA certificate"))?;
+            Some(root)
         }
         _ => None,
     };
@@ -486,7 +505,16 @@ async fn flink_request(
     let client = b.build().map_err(|_| Failure::io(&host, "client setup"))?;
     let method = reqwest::Method::from_bytes(req.method.as_bytes())
         .map_err(|_| Failure::io(&host, "bad method"))?;
-    let slot = format!("{}/{}", conn.id, part);
+    // The cache key holds where the token goes and what makes it: a connection replaced by an import (same id), or a
+    // form edited between two Tests, never sends a token made for one address or command to another.
+    let command_text = match auth {
+        Auth::TokenCommand { command } => command.as_str(),
+        _ => "",
+    };
+    let slot = format!(
+        "{}/{part}\n{base}\n{}\n{command_text}",
+        conn.id, conn.base_path
+    );
     let mut retried = false;
     let r = loop {
         let mut rb = client.request(method.clone(), &url);
@@ -861,6 +889,51 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_child_that_keeps_stdout_open_can_not_hold_the_command_past_its_timeout() {
+        let started = std::time::Instant::now();
+        let r = run_token_command("echo tok; sleep 5 &", Duration::from_millis(800));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(r, Err("it did not finish in 0 s".to_string()));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_token_is_never_reused_for_another_address_under_the_same_id() {
+        let dir = std::env::temp_dir().join(format!("sl-tok-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let command = format!(
+            "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; echo tok$n",
+            dir.join("n").display()
+        );
+        const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let mut seen = vec![];
+        for _ in 0..2 {
+            // The same id each time (Replace keeps it), a new address.
+            let (port, t) = serve_n(vec![OK]);
+            let c: Conn = serde_json::from_value(serde_json::json!({
+                "id": "same-id", "url": format!("http://127.0.0.1:{port}"), "basePath": "",
+                "auth": {"type": "token-command", "command": command}, "headers": [],
+                "transport": {"type": "direct"}, "timeoutMs": 2000
+            }))
+            .unwrap();
+            let req: Req = serde_json::from_str(r#"{"method":"GET","path":"/"}"#).unwrap();
+            tauri::async_runtime::block_on(flink_request(c, req, None)).unwrap();
+            seen.push(t.join().unwrap().remove(0));
+        }
+        assert!(seen[0].contains("authorization: bearer tok1"));
+        assert!(
+            seen[1].contains("authorization: bearer tok2"),
+            "the first host's token went to the second"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A server for `n` requests: answers each with the next reply, and returns what it received.
     fn serve_n(replies: Vec<&'static str>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -968,6 +1041,20 @@ mod tests {
         assert_eq!(
             why(&fx("client.crt"), &fx("client.crt"), None).2,
             "not a PEM private key"
+        );
+        // Audit of cf938da #4: checked up front, named, not a later generic failure.
+        assert_eq!(
+            why(&fx("client.crt"), &fx("other.key"), None).2,
+            "the key does not match the certificate"
+        );
+        assert_eq!(
+            why(
+                &fx("client.crt"),
+                &fx("client.key"),
+                Some(&fx("damaged-ca.crt"))
+            )
+            .2,
+            "not a usable CA certificate"
         );
         assert_eq!(
             why(&fx("client.crt"), &fx("client.key"), Some(&fx("README.md"))),

@@ -86,6 +86,9 @@ export function ImportDialog({
     ? parsed.connections.filter((c, i) => !leftOut(c) && (!dupOf(i) || pick(i) !== 'skip'))
     : [];
   const withCommands = parsed ? parsed.connections.filter((c) => commandsOf(c).length > 0) : [];
+  const offeredDups = parsed
+    ? parsed.duplicates.filter((d) => !leftOut(parsed.connections[d.index]!)).length
+    : 0;
   const apply = () => {
     if (!parsed) return;
     // Every name that will be in use, before any rename: a renamed copy never takes a later row's name.
@@ -162,7 +165,8 @@ export function ImportDialog({
       {parsed && (
         <>
           <p className="m-0 font-mono text-[13px] text-muted">{parsed.file}</p>
-          {parsed.dupError && <ErrorBanner error={parsed.dupError} />}
+          {/* Only rows that are offered: a left-out one (it runs a command) has no choice to make. */}
+          {offeredDups > 0 && <ErrorBanner error={new AppError('CONN-IMPORT-DUP', { n: offeredDups })} />}
           {withCommands.length > 0 && (
             <>
               <ErrorBanner

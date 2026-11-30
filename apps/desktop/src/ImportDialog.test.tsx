@@ -187,3 +187,26 @@ describe('CONN-IMPORT-COMMAND: connections that run a command on this computer',
     expect(screen.queryByText('payments-sso')).toBeNull();
   });
 });
+
+describe('audit of cf938da #5', () => {
+  it('the "already exist" warning counts only the rows offered, not the ones left out for a command', async () => {
+    app();
+    await userEvent.click(screen.getByRole('button', { name: 'Import connections' }));
+    await choose(exportConnections([conn('analytics-prod')]));
+    await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Import 1' }));
+    await screen.findByRole('heading', { level: 1, name: 'Connections' });
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    await choose(
+      exportConnections([
+        conn('analytics-prod', { auth: { type: 'token-command', command: 'vault print token' } }),
+      ]),
+    );
+    const dialog = screen.getByRole('dialog', { name: 'Import connections' });
+    await within(dialog).findByText(/run a command on this computer/);
+    expect(within(dialog).queryByText(/already exist/)).toBeNull();
+    await userEvent.click(
+      within(dialog).getByRole('checkbox', { name: /Import the connections that run a command/ }),
+    );
+    expect(await within(dialog).findByText(/1 connections? already exist/)).toBeInTheDocument();
+  });
+});

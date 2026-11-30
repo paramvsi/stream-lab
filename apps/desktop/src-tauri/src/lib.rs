@@ -232,6 +232,16 @@ fn kind_of(chain: &str, host: &str, port: Option<u16>, proxy: Option<&str>) -> F
             ..Failure::new("tls_untrusted", host)
         };
     }
+    // The server presents a CA certificate as its own (measured: `openssl req -x509` makes CA:TRUE by default). Trusting
+    // it would not help (webpki refuses a CA as an end entity): the server needs a leaf certificate.
+    if chain.contains("causedasendentity") {
+        return Failure {
+            reason: Some(
+                "the server's certificate is a CA certificate, not a server certificate".into(),
+            ),
+            ..Failure::new("tls_other", host)
+        };
+    }
     // rustls on a port that does not speak TLS (https:// to an http server), as measured against a real Flink:
     // "received corrupt message of type invalidcontenttype". Only that type: rustls words ~30 malformed-handshake
     // errors as "corrupt message of type …", and those come from real TLS peers (the generic TLS reason below).
@@ -1132,6 +1142,95 @@ mod tests {
         t.join().unwrap();
     }
 
+    /// A real mTLS handshake: `openssl s_server` that demands a client certificate trusted by tests/fixtures/client.crt,
+    /// with a throwaway server certificate for localhost. Needs `openssl` on PATH; run with `-- --ignored`.
+    fn mtls_server(port: u16) -> (std::process::Child, std::path::PathBuf) {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("sl-mtls-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+            ])
+            .args([
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+            ])
+            .arg("-keyout")
+            .arg(dir.join("server.key"))
+            .arg("-out")
+            .arg(dir.join("server.crt"))
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let fx = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let child = Command::new("openssl")
+            .args([
+                "s_server",
+                "-quiet",
+                "-www",
+                "-Verify",
+                "1",
+                "-verify_return_error",
+            ])
+            .args(["-accept", &port.to_string()])
+            .arg("-cert")
+            .arg(dir.join("server.crt"))
+            .arg("-key")
+            .arg(dir.join("server.key"))
+            .args(["-CAfile", &format!("{fx}/client.crt")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        (child, dir)
+    }
+
+    #[test]
+    #[ignore = "needs openssl on PATH (a real mTLS handshake)"]
+    fn real_mtls_handshake_with_and_without_a_client_certificate() {
+        let port = 18443;
+        let (mut server, dir) = mtls_server(port);
+        let fx = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let ca = dir.join("server.crt").to_string_lossy().to_string();
+        let go = |auth: serde_json::Value| {
+            let c: Conn = serde_json::from_value(serde_json::json!({
+                "id": "mtls", "url": format!("https://localhost:{port}"), "basePath": "", "auth": auth,
+                "headers": [], "transport": {"type": "direct"}, "timeoutMs": 5000
+            }))
+            .unwrap();
+            let req: Req =
+                serde_json::from_value(serde_json::json!({"method": "GET", "path": "/"})).unwrap();
+            tauri::async_runtime::block_on(flink_request(c, req, None))
+        };
+        let with = go(
+            serde_json::json!({"type": "mtls", "cert": format!("{fx}/client.crt"),
+            "key": format!("{fx}/client.key"), "ca": ca}),
+        );
+        // No client certificate: the server ends the handshake.
+        let without = go(serde_json::json!({"type": "none"}));
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(with.map(|r| r.status), Ok(200));
+        let f = without
+            .err()
+            .expect("the server must refuse a client without a certificate");
+        assert!(f.kind.starts_with("tls") || f.kind == "io", "{f:?}");
+    }
+
     #[test]
     #[ignore = "needs a Flink cluster on localhost:8081 (docker compose -f docker/compose.yml up -d)"]
     fn real_cluster_answers_config_and_overview() {
@@ -1217,6 +1316,15 @@ mod tests {
             "tls_other"
         );
         assert_eq!(k("connection reset by peer", None), "io");
+        // Measured against openssl s_server with a default `req -x509` certificate.
+        let f = kind_of(
+            "client error (connect) invalid peer certificate: other(othererror(causedasendentity))",
+            "h",
+            None,
+            None,
+        );
+        assert_eq!(f.kind, "tls_other");
+        assert!(f.reason.unwrap().contains("CA certificate"));
         // Another malformed handshake from a real TLS peer: TLS, but not "this is not TLS".
         let f = kind_of(
             "received corrupt message of type TrailingData(ClientHello)",

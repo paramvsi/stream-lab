@@ -27,7 +27,7 @@ With the cluster up and one running job (`docker exec streamlab-flink-22-jobmana
 
 ```sh
 FLINK_URL=http://localhost:8081 pnpm vitest run packages/flink/src/real-cluster.test.ts   # every reader, Test connection, a savepoint
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --ignored                  # the Rust transport and real failure kinds
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --ignored                  # the Rust transport, real failure kinds, a real mTLS handshake (openssl)
 ```
 
 The Rust failure checks assume an ordinary network: `192.0.2.1` (TEST-NET-1) is silently dropped (no route

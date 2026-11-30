@@ -232,6 +232,14 @@ fn kind_of(chain: &str, host: &str, port: Option<u16>, proxy: Option<&str>) -> F
             ..Failure::new("tls_untrusted", host)
         };
     }
+    // rustls on a port that does not speak TLS (https:// to an http server), as measured against a real Flink:
+    // "received corrupt message of type invalidcontenttype".
+    if chain.contains("corrupt message") || chain.contains("invalidcontenttype") {
+        return Failure {
+            reason: Some("the server did not answer with TLS: check http:// or https://".into()),
+            ..Failure::new("tls_other", host)
+        };
+    }
     if chain.contains("tls") || chain.contains("certificate") || chain.contains("handshake") {
         return Failure {
             reason: Some("TLS handshake failed".into()),
@@ -1084,6 +1092,65 @@ mod tests {
         );
     }
 
+    // Real network, real cluster (docker/compose.yml): run with `cargo test -- --ignored` while Flink is up on :8081.
+    // The kinds above are checked against made-up error text; these check them against what reqwest really says.
+    fn real(url: &str, path: &str, timeout_ms: u64) -> Result<Resp, Failure> {
+        let c: Conn = serde_json::from_value(serde_json::json!({
+            "id": "real", "url": url, "basePath": "", "auth": {"type": "none"}, "headers": [],
+            "transport": {"type": "direct"}, "timeoutMs": timeout_ms
+        }))
+        .unwrap();
+        let req: Req =
+            serde_json::from_value(serde_json::json!({"method": "GET", "path": path})).unwrap();
+        tauri::async_runtime::block_on(flink_request(c, req, None))
+    }
+
+    #[test]
+    #[ignore = "needs a Flink cluster on localhost:8081 (docker compose -f docker/compose.yml up -d)"]
+    fn real_cluster_answers_config_and_overview() {
+        let r = real("http://localhost:8081", "/config", 5000).unwrap();
+        assert_eq!(r.status, 200);
+        assert!(r.body.contains("\"flink-version\""), "{}", r.body);
+        assert_eq!(
+            real("http://localhost:8081", "/overview", 5000)
+                .unwrap()
+                .status,
+            200
+        );
+        assert_eq!(
+            real("http://localhost:8081", "/no-such-path", 5000)
+                .unwrap()
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    #[ignore = "real network"]
+    fn real_failures_are_classified() {
+        // Nothing listens on port 1.
+        let f = real("http://127.0.0.1:1", "/config", 3000).err().unwrap();
+        assert_eq!((f.kind, f.port), ("refused", Some(1)));
+        // A name that can not resolve (.invalid is reserved).
+        assert_eq!(
+            real("http://flink.invalid:8081", "/config", 3000)
+                .err()
+                .unwrap()
+                .kind,
+            "dns"
+        );
+        // A blackholed address (TEST-NET-1 is never routed): the connection's timeout.
+        let f = real("http://192.0.2.1:8081", "/config", 1000)
+            .err()
+            .unwrap();
+        assert_eq!((f.kind, f.timeout_s), ("timeout", Some(1)));
+        // TLS to a plain-http port: a TLS failure, not trust (the trust dialog would not help).
+        let f = real("https://localhost:8081", "/config", 3000)
+            .err()
+            .unwrap();
+        assert_eq!(f.kind, "tls_other", "{f:?}");
+    }
+
     #[test]
     fn join_has_one_slash_at_each_seam() {
         assert_eq!(
@@ -1123,6 +1190,14 @@ mod tests {
             "tls_other"
         );
         assert_eq!(k("connection reset by peer", None), "io");
+        // rustls's words for https:// to an http port (measured against a real Flink 2.2).
+        assert_eq!(
+            k(
+                "client error (connect) received corrupt message of type invalidcontenttype",
+                None
+            ),
+            "tls_other"
+        );
         assert_eq!(
             k("tunnel error: unsuccessful", Some("http://px:3128")),
             "proxy"

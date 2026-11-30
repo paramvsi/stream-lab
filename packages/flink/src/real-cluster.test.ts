@@ -21,7 +21,7 @@ import {
 /**
  * Every reader against a real Flink cluster (docker/compose.yml with a running job), so the zod schemas written from
  * the REST docs meet real responses. Opt-in: FLINK_URL=http://localhost:8081 vitest run packages/flink/src/real-cluster.test.ts
- * (skipped otherwise, and in CI). Needs one RUNNING job, e.g. `flink run -d examples/streaming/StateMachineExample.jar`.
+ * (skipped otherwise, and in CI). Needs one RUNNING job, e.g. `flink run -d examples/streaming/TopSpeedWindowing.jar`.
  */
 // The package has no Node types (it runs in the webview); vitest runs under Node, where process exists.
 const URL_ = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.FLINK_URL;

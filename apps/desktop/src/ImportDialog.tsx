@@ -30,6 +30,18 @@ const needsSecret = (c: Connection) =>
     (c.gateway.auth?.type === 'basic' || c.gateway.auth?.type === 'bearer'));
 
 /**
+ * The commands a connection runs on this computer: a token command (its own login or the SQL Gateway's) and the
+ * managed service's refresh command. From a file, they are code someone else wrote: shown, and left out unless the
+ * user trusts the file (CONN-IMPORT-COMMAND).
+ */
+export const commandsOf = (c: Connection): string[] =>
+  [
+    c.auth.type === 'token-command' ? c.auth.command : '',
+    c.gateway?.auth?.type === 'token-command' ? c.gateway.auth.command : '',
+    c.refreshCommand ?? '',
+  ].filter((x) => x.trim());
+
+/**
  * CONN-08 import (board D03b): choose a connections file, see what it holds — new, already here (skip / replace /
  * keep both, CONN-IMPORT-DUP; keep both renames), and which ones need their secret entered after import — then
  * import. A broken file is CONN-IMPORT-INVALID and nothing is imported. Replace keeps the existing connection's id.
@@ -48,6 +60,8 @@ export function ImportDialog({
   const [parsed, setParsed] = useState<Parsed | null>(null);
   const [error, setError] = useState<AppError | null>(null);
   const [choice, setChoice] = useState<Record<number, Choice>>({});
+  // Connections that run a command come in only when this is ticked (off for every new file).
+  const [trustCommands, setTrustCommands] = useState(false);
   const imported = useRef(false);
   const close = () => {
     reset();
@@ -57,6 +71,7 @@ export function ImportDialog({
     setParsed(null);
     setError(null);
     setChoice({});
+    setTrustCommands(false);
   };
   const read = async (f: File) => {
     reset();
@@ -66,7 +81,11 @@ export function ImportDialog({
   };
   const dupOf = (i: number) => parsed?.duplicates.find((d) => d.index === i);
   const pick = (i: number) => choice[i] ?? 'both';
-  const chosen = parsed ? parsed.connections.filter((_, i) => !dupOf(i) || pick(i) !== 'skip') : [];
+  const leftOut = (c: Connection) => !trustCommands && commandsOf(c).length > 0;
+  const chosen = parsed
+    ? parsed.connections.filter((c, i) => !leftOut(c) && (!dupOf(i) || pick(i) !== 'skip'))
+    : [];
+  const withCommands = parsed ? parsed.connections.filter((c) => commandsOf(c).length > 0) : [];
   const apply = () => {
     if (!parsed) return;
     // Every name that will be in use, before any rename: a renamed copy never takes a later row's name.
@@ -77,6 +96,7 @@ export function ImportDialog({
     const add: Connection[] = [];
     const replace: Connection[] = [];
     parsed.connections.forEach((c, i) => {
+      if (leftOut(c)) return;
       const d = dupOf(i);
       if (!d) add.push(c);
       else if (pick(i) === 'replace')
@@ -116,7 +136,7 @@ export function ImportDialog({
             {...(!parsed
               ? { disabledReason: 'Choose a connections file first.' }
               : !chosen.length
-                ? { disabledReason: 'Every connection in the file is skipped.' }
+                ? { disabledReason: 'Every connection in the file is skipped or left out.' }
                 : {})}
           >
             {parsed ? `Import ${chosen.length}` : 'Import'}
@@ -143,6 +163,22 @@ export function ImportDialog({
         <>
           <p className="m-0 font-mono text-[13px] text-muted">{parsed.file}</p>
           {parsed.dupError && <ErrorBanner error={parsed.dupError} />}
+          {withCommands.length > 0 && (
+            <>
+              <ErrorBanner
+                error={new AppError('CONN-IMPORT-COMMAND', { n: withCommands.length, file: parsed.file })}
+              />
+              <label className="flex items-center gap-2 text-[14px]">
+                <input
+                  type="checkbox"
+                  className="sl-focus accent-rose-600"
+                  checked={trustCommands}
+                  onChange={(e) => setTrustCommands(e.target.checked)}
+                />
+                Import the connections that run a command (I trust this file)
+              </label>
+            </>
+          )}
           <Table
             label="Connections in the file"
             rows={parsed.connections.map((c, i) => ({ c, i }))}
@@ -157,6 +193,18 @@ export function ImportDialog({
                 key: 'note',
                 header: 'Note',
                 render: (r) => {
+                  const cmds = commandsOf(r.c);
+                  if (cmds.length && !trustCommands)
+                    return (
+                      <span className="flex flex-col gap-1">
+                        <span>Runs a command · left out</span>
+                        {cmds.map((c) => (
+                          <code key={c} className="font-mono text-[12px] break-all text-muted">
+                            {c}
+                          </code>
+                        ))}
+                      </span>
+                    );
                   const d = dupOf(r.i);
                   const secret = needsSecret(r.c) ? 'Enter its secret after import' : '';
                   if (!d) return secret ? `New · ${secret}` : 'New';

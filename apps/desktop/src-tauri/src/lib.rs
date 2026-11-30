@@ -1,7 +1,12 @@
 //! The desktop shell (FLINK_API.md "How the app reaches a cluster"): every cluster request goes through the one
 //! command `flink_request`, which adds the base URL, base path, login (from the OS keychain), headers, proxy and
 //! timeout. Secrets never reach JS after save and are never logged: this crate logs nothing.
-//! ponytail: direct + HTTP proxy only; token command, mTLS, CA files, SSH and port-forward come with CONN-06/12.
+//! Logins: none, basic, bearer, token command (re-run on a 401) and mTLS (PEM files, optional CA).
+//! ponytail: direct + HTTP proxy only; SSH tunnels, port-forward and certificate trust come with CONN-06/12 (v1).
+
+// Failure is the typed error JS receives (serialized once per request, never passed around a hot loop): boxing it
+// would buy nothing.
+#![allow(clippy::result_large_err)]
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -14,10 +19,20 @@ const SERVICE: &str = "Stream Lab";
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum Auth {
     None,
-    Basic { user: String },
+    Basic {
+        user: String,
+    },
     Bearer,
-    TokenCommand,
-    Mtls,
+    /// A command that prints a token (FLINK_API.md: re-run when a 401 arrives).
+    TokenCommand {
+        command: String,
+    },
+    /// Client certificate and key as PEM files, and an optional CA (paths on this computer).
+    Mtls {
+        cert: String,
+        key: String,
+        ca: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -92,6 +107,9 @@ pub struct Failure {
     proxy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
+    /// mtls_file: the file that could not be used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
 }
 
 impl Failure {
@@ -104,6 +122,7 @@ impl Failure {
             reason: None,
             proxy: None,
             status: None,
+            file: None,
         }
     }
     fn io(host: &str, reason: &str) -> Self {
@@ -225,6 +244,159 @@ fn kind_of(chain: &str, host: &str, port: Option<u16>, proxy: Option<&str>) -> F
     Failure::io(host, "connection closed")
 }
 
+/// Token-command tokens, by connection and login part, for this run of the app (memory only, never written).
+static TOKENS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+const TOKEN_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Runs a token command (the user's own, from their connection) and returns what it printed, trimmed. The error is
+/// our own words (exit code, timeout, nothing printed), never the command's output, which may hold a secret.
+fn run_token_command(command: &str, timeout: Duration) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "it could not be started".to_string())?;
+    // Read stdout on its own thread: a command that prints more than a pipe holds would otherwise never finish.
+    let mut out_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        if let Some(o) = out_pipe.as_mut() {
+            let _ = o.read_to_string(&mut out); // unreadable output is treated as no token, below
+        }
+        out
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() > timeout => {
+                let _ = child.kill(); // best effort: the timeout is what is reported
+                let _ = child.wait();
+                return Err(format!("it did not finish in {} s", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return Err("it could not be waited for".to_string()),
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(match status.code() {
+            Some(c) => format!("it exited with code {c}"),
+            None => "it was stopped".to_string(),
+        });
+    }
+    let token = out.trim().to_string();
+    if token.is_empty() {
+        Err("it printed no token".to_string())
+    } else {
+        Ok(token)
+    }
+}
+
+/// The cached token for `slot`, or a fresh one from the command (run off the async runtime: it blocks).
+async fn token_for(slot: &str, command: &str, host: &str) -> Result<String, Failure> {
+    if let Some(t) = TOKENS.lock().ok().and_then(|m| m.get(slot).cloned()) {
+        return Ok(t);
+    }
+    let cmd = command.to_string();
+    let got = tauri::async_runtime::spawn_blocking(move || {
+        run_token_command(&cmd, TOKEN_COMMAND_TIMEOUT)
+    })
+    .await
+    .map_err(|_| Failure::io(host, "token command"))?;
+    match got {
+        Ok(t) => {
+            if let Ok(mut m) = TOKENS.lock() {
+                m.insert(slot.to_string(), t.clone());
+            }
+            Ok(t)
+        }
+        Err(reason) => Err(Failure {
+            reason: Some(reason),
+            ..Failure::new("token_command", host)
+        }),
+    }
+}
+
+fn forget_token(slot: &str) {
+    if let Ok(mut m) = TOKENS.lock() {
+        m.remove(slot);
+    }
+}
+
+/// mTLS: the identity (certificate + key) and an optional CA from PEM files. Each failure names its file.
+fn mtls(
+    cert: &str,
+    key: &str,
+    ca: Option<&str>,
+    host: &str,
+) -> Result<(reqwest::Identity, Option<reqwest::Certificate>), Failure> {
+    let bad = |file: &str, reason: &str| Failure {
+        file: Some(file.to_string()),
+        reason: Some(reason.to_string()),
+        ..Failure::new("mtls_file", host)
+    };
+    let read = |file: &str| {
+        std::fs::read(file).map_err(|e| {
+            bad(
+                file,
+                match e.kind() {
+                    std::io::ErrorKind::NotFound => "no such file",
+                    std::io::ErrorKind::PermissionDenied => "permission denied",
+                    _ => "it could not be read",
+                },
+            )
+        })
+    };
+    let has = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
+    let c = read(cert)?;
+    let k = read(key)?;
+    if !has(&c, b"-----BEGIN CERTIFICATE-----") {
+        return Err(bad(cert, "not a PEM certificate"));
+    }
+    if has(&k, b"ENCRYPTED") {
+        return Err(bad(key, "the key is encrypted; use an unencrypted key"));
+    }
+    if !has(&k, b"PRIVATE KEY-----") {
+        return Err(bad(key, "not a PEM private key"));
+    }
+    let mut both = c;
+    both.push(b'\n');
+    both.extend_from_slice(&k);
+    let id = reqwest::Identity::from_pem(&both)
+        .map_err(|_| bad(key, "the certificate and key do not form a client identity"))?;
+    let root = match ca {
+        Some(path) if !path.trim().is_empty() => {
+            let pem = read(path)?;
+            if !has(&pem, b"-----BEGIN CERTIFICATE-----") {
+                return Err(bad(path, "not a PEM certificate"));
+            }
+            Some(
+                reqwest::Certificate::from_pem(&pem)
+                    .map_err(|_| bad(path, "not a PEM certificate"))?,
+            )
+        }
+        _ => None,
+    };
+    Ok((id, root))
+}
+
 #[tauri::command]
 async fn flink_request(
     conn: Conn,
@@ -279,6 +451,25 @@ async fn flink_request(
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms))
         .redirect(policy);
+    // The login: the gateway's own when it has one, else the REST login.
+    let (auth, part) = match (&conn.gateway, to_gateway) {
+        (
+            Some(Gateway {
+                same_login: false,
+                auth: Some(a),
+                ..
+            }),
+            true,
+        ) => (a, "gateway"),
+        _ => (&conn.auth, "login"),
+    };
+    if let Auth::Mtls { cert, key, ca } = auth {
+        let (id, root) = mtls(cert, key, ca.as_deref(), &host)?;
+        b = b.identity(id);
+        if let Some(root) = root {
+            b = b.add_root_certificate(root);
+        }
+    }
     let mut proxy_url = None;
     if let Transport::Proxy { url: p, user } = &conn.transport {
         let mut px =
@@ -295,55 +486,56 @@ async fn flink_request(
     let client = b.build().map_err(|_| Failure::io(&host, "client setup"))?;
     let method = reqwest::Method::from_bytes(req.method.as_bytes())
         .map_err(|_| Failure::io(&host, "bad method"))?;
-    let mut rb = client.request(method, &url);
-    if let Some(q) = &req.query {
-        rb = rb.query(q);
-    }
-    if let Some(body) = &req.body {
-        rb = rb.json(body);
-    }
-
-    // The login: the gateway's own when it has one, else the REST login.
-    let (auth, part) = match (&conn.gateway, to_gateway) {
-        (
-            Some(Gateway {
-                same_login: false,
-                auth: Some(a),
-                ..
-            }),
-            true,
-        ) => (a, "gateway"),
-        _ => (&conn.auth, "login"),
+    let slot = format!("{}/{}", conn.id, part);
+    let mut retried = false;
+    let r = loop {
+        let mut rb = client.request(method.clone(), &url);
+        if let Some(q) = &req.query {
+            rb = rb.query(q);
+        }
+        if let Some(body) = &req.body {
+            rb = rb.json(body);
+        }
+        match auth {
+            Auth::None | Auth::Mtls { .. } => {}
+            Auth::Basic { user } => {
+                let pw = need(part)?;
+                let raw = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}"));
+                rb = rb.header("Authorization", format!("Basic {raw}"));
+            }
+            Auth::Bearer => {
+                let t = need(part)?;
+                rb = rb.header("Authorization", format!("Bearer {t}"));
+            }
+            Auth::TokenCommand { command } => {
+                let t = token_for(&slot, command, &host).await?;
+                rb = rb.header("Authorization", format!("Bearer {t}"));
+            }
+        }
+        for h in &conn.headers {
+            // A saved connection has no value on a secret header (splitSecrets): the keychain's. A draft under Test
+            // still carries what was typed: that.
+            let v = match &h.value {
+                Some(v) => v.clone(),
+                None => need(&format!("header:{}", h.name.trim().to_lowercase()))?,
+            };
+            rb = rb.header(h.name.trim(), v);
+        }
+        let r = rb
+            .send()
+            .await
+            .map_err(|e| classify(&e, &host, port, timeout_ms / 1000, proxy_url.as_deref()))?;
+        // FLINK_API.md: a token command is re-run when a 401 arrives. The stale token is always dropped; the request
+        // is sent again once, and only a GET (a POST is never re-sent automatically: CLAUDE.md).
+        if r.status().as_u16() == 401 && matches!(auth, Auth::TokenCommand { .. }) {
+            forget_token(&slot);
+            if !retried && method == reqwest::Method::GET {
+                retried = true;
+                continue;
+            }
+        }
+        break r;
     };
-    match auth {
-        Auth::None => {}
-        Auth::Basic { user } => {
-            let pw = need(part)?;
-            let raw = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}"));
-            rb = rb.header("Authorization", format!("Basic {raw}"));
-        }
-        Auth::Bearer => {
-            let t = need(part)?;
-            rb = rb.header("Authorization", format!("Bearer {t}"));
-        }
-        Auth::TokenCommand | Auth::Mtls => {
-            return Err(Failure::io(&host, "this login type is not supported yet"))
-        }
-    }
-    for h in &conn.headers {
-        // A saved connection has no value on a secret header (splitSecrets): the keychain's. A draft under Test
-        // still carries what was typed: that.
-        let v = match &h.value {
-            Some(v) => v.clone(),
-            None => need(&format!("header:{}", h.name.trim().to_lowercase()))?,
-        };
-        rb = rb.header(h.name.trim(), v);
-    }
-
-    let r = rb
-        .send()
-        .await
-        .map_err(|e| classify(&e, &host, port, timeout_ms / 1000, proxy_url.as_deref()))?;
     let status = r.status().as_u16();
     // A plain-http target's proxy answers 407 itself (an https one fails the CONNECT above): CONN-PROXY too.
     if status == 407 {
@@ -650,6 +842,141 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "left behind: {left:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // CONN-03: token command.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_token_command_prints_the_token_or_says_why_not() {
+        let t = |c: &str| run_token_command(c, Duration::from_secs(5));
+        assert_eq!(t("echo '  tok-1  '"), Ok("tok-1".to_string()));
+        assert_eq!(
+            t("echo secret; exit 3"),
+            Err("it exited with code 3".to_string())
+        );
+        assert_eq!(t("true"), Err("it printed no token".to_string()));
+        assert_eq!(
+            run_token_command("sleep 5", Duration::from_millis(300)),
+            Err("it did not finish in 0 s".to_string())
+        );
+    }
+
+    /// A server for `n` requests: answers each with the next reply, and returns what it received.
+    fn serve_n(replies: Vec<&'static str>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            replies
+                .into_iter()
+                .map(|reply| {
+                    let (mut s, _) = l.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    s.write_all(reply.as_bytes()).unwrap();
+                    String::from_utf8_lossy(&buf[..n]).to_lowercase()
+                })
+                .collect()
+        });
+        (port, t)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_401_reruns_the_token_command_and_retries_a_get_once_never_a_post() {
+        let dir = std::env::temp_dir().join(format!("sl-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("n");
+        // Each run prints the next token: tok1, tok2, …
+        let command = format!(
+            "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; echo tok$n",
+            counter.display()
+        );
+        let conn_with = |port: u16| -> Conn {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("tok-{port}"), "url": format!("http://127.0.0.1:{port}"), "basePath": "",
+                "auth": {"type": "token-command", "command": command}, "headers": [],
+                "transport": {"type": "direct"}, "timeoutMs": 2000
+            }))
+            .unwrap()
+        };
+        const UNAUTH: &str = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+        const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        // GET: 401 with tok1, then a fresh token and one retry.
+        let (port, t) = serve_n(vec![UNAUTH, OK]);
+        let req: Req = serde_json::from_str(r#"{"method":"GET","path":"/jobs/overview"}"#).unwrap();
+        let r = tauri::async_runtime::block_on(flink_request(conn_with(port), req, None)).unwrap();
+        assert_eq!(r.status, 200);
+        let seen = t.join().unwrap();
+        assert!(seen[0].contains("authorization: bearer tok1"));
+        assert!(seen[1].contains("authorization: bearer tok2"));
+        // POST: the 401 comes back as it is (never re-sent); the next request runs the command again.
+        let (port, t) = serve_n(vec![UNAUTH]);
+        let req: Req = serde_json::from_str(r#"{"method":"POST","path":"/jobs/x/stop"}"#).unwrap();
+        let r = tauri::async_runtime::block_on(flink_request(conn_with(port), req, None)).unwrap();
+        assert_eq!(r.status, 401);
+        assert_eq!(t.join().unwrap().len(), 1);
+        // A command that fails is a token_command failure in our words, not its output.
+        let bad: Conn = serde_json::from_value(serde_json::json!({
+            "id": "tok-bad", "url": "http://127.0.0.1:9", "basePath": "",
+            "auth": {"type": "token-command", "command": "echo hunter2; exit 1"}, "headers": [],
+            "transport": {"type": "direct"}, "timeoutMs": 1000
+        }))
+        .unwrap();
+        let req: Req = serde_json::from_str(r#"{"method":"GET","path":"/"}"#).unwrap();
+        let f = tauri::async_runtime::block_on(flink_request(bad, req, None))
+            .err()
+            .unwrap();
+        assert_eq!(
+            (f.kind, f.reason.as_deref()),
+            ("token_command", Some("it exited with code 1"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // CONN-03: mTLS.
+    #[test]
+    fn mtls_reads_the_pem_files_or_names_the_one_it_could_not_use() {
+        let fx = |f: &str| format!("{}/tests/fixtures/{f}", env!("CARGO_MANIFEST_DIR"));
+        assert!(mtls(&fx("client.crt"), &fx("client.key"), None, "h").is_ok());
+        assert!(mtls(
+            &fx("client.crt"),
+            &fx("client.key"),
+            Some(&fx("client.crt")),
+            "h"
+        )
+        .is_ok());
+        let why = |cert: &str, key: &str, ca: Option<&str>| {
+            let f = mtls(cert, key, ca, "h").err().unwrap();
+            (f.kind, f.file.unwrap(), f.reason.unwrap())
+        };
+        assert_eq!(
+            why("/no/such.crt", &fx("client.key"), None),
+            (
+                "mtls_file",
+                "/no/such.crt".to_string(),
+                "no such file".to_string()
+            )
+        );
+        assert_eq!(
+            why(&fx("client.key"), &fx("client.key"), None).2,
+            "not a PEM certificate"
+        );
+        assert_eq!(
+            why(&fx("client.crt"), &fx("client-encrypted.key"), None).2,
+            "the key is encrypted; use an unencrypted key"
+        );
+        assert_eq!(
+            why(&fx("client.crt"), &fx("client.crt"), None).2,
+            "not a PEM private key"
+        );
+        assert_eq!(
+            why(&fx("client.crt"), &fx("client.key"), Some(&fx("README.md"))),
+            (
+                "mtls_file",
+                fx("README.md"),
+                "not a PEM certificate".to_string()
+            )
+        );
     }
 
     #[test]

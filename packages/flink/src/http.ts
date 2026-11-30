@@ -35,7 +35,11 @@ export type TransportKind =
   | 'ssh_auth'
   | 'ssh_host_key'
   | 'k8s'
-  | 'io';
+  | 'io'
+  /** The login's token command gave no token (reason: our words, never its output). */
+  | 'token_command'
+  /** An mTLS certificate, key or CA file could not be used. */
+  | 'mtls_file';
 export interface TransportFailure {
   kind: TransportKind;
   host: string;
@@ -49,6 +53,7 @@ export interface TransportFailure {
   svc?: string;
   ns?: string;
   ctx?: string;
+  file?: string;
 }
 /** What `flink_request` rejects with when no HTTP response came back. */
 export class TransportError extends Error {
@@ -89,6 +94,14 @@ export function fromTransport(f: TransportFailure, cause?: unknown): AppError {
       return new AppError('CONN-K8S-CONTEXT', { svc: f.svc ?? '', ns: f.ns ?? '', ctx: f.ctx ?? '' }, cause);
     case 'io':
       return new AppError('CONN-IO', { host, reason: f.reason ?? 'connection reset' }, cause);
+    case 'token_command':
+      return new AppError('CONN-TOKEN-COMMAND', { host, reason: f.reason ?? 'it failed' }, cause);
+    case 'mtls_file':
+      return new AppError(
+        'CONN-MTLS-FILE',
+        { file: f.file ?? '', reason: f.reason ?? 'it could not be read' },
+        cause,
+      );
   }
 }
 

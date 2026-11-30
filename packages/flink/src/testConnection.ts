@@ -49,6 +49,8 @@ class StepFailure extends Error {
   constructor(
     readonly at: StepId,
     readonly error: AppError,
+    /** Nothing was sent (a local problem: the token command, an mTLS file): the steps before were not tried. */
+    readonly untried = false,
   ) {
     super(error.code);
   }
@@ -108,7 +110,11 @@ export async function* testConnection(
       r = await http({ method: 'GET', path: '/config' });
     } catch (e) {
       if (!(e instanceof TransportError)) throw e;
-      throw new StepFailure(e.failure.kind === 'dns' ? 'resolve' : 'connect', fromTransport(e.failure, e));
+      const k = e.failure.kind;
+      // A token command that gave no token fails the sign-in, and an mTLS file the TLS connection, both before
+      // anything was sent.
+      const at = k === 'dns' ? 'resolve' : k === 'token_command' ? 'login' : 'connect';
+      throw new StepFailure(at, fromTransport(e.failure, e), k === 'token_command' || k === 'mtls_file');
     }
     yield { id: 'resolve', status: 'pass' };
     yield { id: 'connect', status: 'pass' };
@@ -149,9 +155,10 @@ export async function* testConnection(
   } catch (e) {
     if (!(e instanceof StepFailure)) throw e;
     const i = STEPS.findIndex((s) => s.id === e.at);
-    // Steps before the failure passed (a transport failure at "connect" means the host did resolve); this one
-    // failed; the rest are skipped.
-    if (e.at === 'connect') yield { id: 'resolve', status: 'pass' };
+    // Steps before the failure passed (a transport failure at "connect" means the host did resolve), or were not
+    // tried (a local failure, before anything was sent); this one failed; the rest are skipped.
+    if (e.untried) for (const s of STEPS.slice(0, i)) yield { id: s.id, status: 'skip' };
+    else if (e.at === 'connect') yield { id: 'resolve', status: 'pass' };
     yield { id: e.at, status: 'fail', error: e.error };
     yield* skipFrom(i + 1);
     return { result: 'fail', error: e.error };

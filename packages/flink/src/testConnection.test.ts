@@ -199,3 +199,36 @@ describe('audit of 27279b8', () => {
     expect(v.steps[3]).toMatchObject({ id: 'flink', status: 'pass' });
   });
 });
+
+describe('CONN-03 token command and mTLS in Test connection', () => {
+  it('a token command that gave no token fails "Sign in"; the steps before were not tried', async () => {
+    const { steps } = await run(async () => {
+      throw new TransportError({
+        kind: 'token_command',
+        host: 'flink.example.com',
+        reason: 'it exited with code 1',
+      });
+    });
+    expect(statuses(steps).slice(0, 4)).toEqual([
+      'resolve:skip',
+      'connect:skip',
+      'login:fail:CONN-TOKEN-COMMAND',
+      'flink:skip',
+    ]);
+  });
+  it('an mTLS file that could not be used fails "Connect (TCP / TLS)"; resolving was not tried', async () => {
+    const { steps } = await run(async () => {
+      throw new TransportError({
+        kind: 'mtls_file',
+        host: 'flink.example.com',
+        file: '/c.key',
+        reason: 'no such file',
+      });
+    });
+    expect(statuses(steps).slice(0, 3)).toEqual([
+      'resolve:skip',
+      'connect:fail:CONN-MTLS-FILE',
+      'login:skip',
+    ]);
+  });
+});

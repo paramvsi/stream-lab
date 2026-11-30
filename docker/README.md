@@ -19,3 +19,16 @@ Not here yet (added with the milestone that needs them):
 
 - the Kafka SQL connector jar for the gateway (M9), and the sample data loader (M7);
 - Caddy proxy with a base path and basic auth, self-signed TLS, mTLS, the HA leader-kill compose, and toxiproxy (M6, M11).
+
+## Checks against a real cluster (opt-in)
+
+With the cluster up and one running job (`docker exec streamlab-flink-22-jobmanager-1 flink run -d
+/opt/flink/examples/streaming/TopSpeedWindowing.jar`):
+
+```sh
+FLINK_URL=http://localhost:8081 pnpm vitest run packages/flink/src/real-cluster.test.ts   # every reader, Test connection, a savepoint
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml -- --ignored                  # the Rust transport and real failure kinds
+```
+
+`StateMachineExample.jar` is not a good fixture here: its print sink declines every checkpoint, so it restarts in a loop.
+
